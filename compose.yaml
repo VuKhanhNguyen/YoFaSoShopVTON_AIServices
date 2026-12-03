@@ -5,9 +5,12 @@ services:
       dockerfile: Dockerfile.api
     env_file: .env
     environment:
+      TZ: Asia/Ho_Chi_Minh
       RUNTIME_DIR: /app/data/runtime
       DEEPFASHION_WEIGHTS: /app/weights/deepfashion2_yolov8s-seg.pt
       POSE_WEIGHTS: /app/weights/yolo26s-pose.pt
+      SAM2_WEIGHTS: /app/weights/sam2/sam2.1_l.pt
+      VLM_MODEL_DIR: /app/api/models/vlm/Qwen3-VL-4B-Instruct
     ports:
       - "${AI_BIND_HOST:-127.0.0.1}:${AI_HOST_PORT:-8000}:8000"
     volumes:
@@ -19,6 +22,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+
   gpu-worker:
     profiles: [gpu]
     build:
@@ -26,11 +30,15 @@ services:
       dockerfile: Dockerfile.gpu
     env_file: .env
     environment:
+      TZ: Asia/Ho_Chi_Minh
       AI_MODE: real
       EMBEDDED_WORKER: "false"
+      VISION_DEVICE: cuda
       RUNTIME_DIR: /app/data/runtime
       DEEPFASHION_WEIGHTS: /app/weights/deepfashion2_yolov8s-seg.pt
       POSE_WEIGHTS: /app/weights/yolo26s-pose.pt
+      SAM2_WEIGHTS: /app/weights/sam2/sam2.1_l.pt
+      VLM_MODEL_DIR: /app/api/models/vlm/Qwen3-VL-4B-Instruct
       HF_HOME: /app/.cache/huggingface
     volumes:
       - "${HOST_RUNTIME_DIR:-./data/runtime}:/app/data/runtime"

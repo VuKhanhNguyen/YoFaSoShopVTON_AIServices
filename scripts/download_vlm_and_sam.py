@@ -139,6 +139,8 @@ def download_file_with_progress(url: str, dest_path: Path) -> None:
 
 def download_hf_repo(repo_id: str, local_dir: Path, hf_token: str | None = None) -> None:
     """Download a full model snapshot directly into local_dir (không nhân đôi bản sao trong HF cache)."""
+    # Kích hoạt hf_transfer trước khi import huggingface_hub để tăng tốc kéo Qwen3-VL lên ~400-800 MB/s trên GPU cloud
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
     try:
         from huggingface_hub import snapshot_download
     except ImportError:

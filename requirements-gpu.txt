@@ -10,3 +10,4 @@ huggingface-hub>=0.25.2,<1
 accelerate>=0.34.0
 qwen-vl-utils>=0.0.8
 tqdm>=4.66.5
+hf_transfer>=0.1.9
