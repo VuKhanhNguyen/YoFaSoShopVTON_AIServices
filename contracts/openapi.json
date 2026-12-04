@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "YoFaSoShop Internal AI API",
-    "description": "API AI nội bộ. Mock luôn đánh dấu simulated; không chứa nghiệp vụ đơn hàng/điểm thẩm mỹ.",
+    "description": "API AI Services cho VTON, không chứa nghiệp vụ đơn hàng/điểm thẩm mỹ.",
     "version": "1.0.0"
   },
   "paths": {
@@ -32,7 +32,7 @@
           "Health"
         ],
         "summary": "Ready",
-        "description": "Queue storage + heartbeat + file checkpoint; chưa thay inference nghiệm thu.",
+        "description": "Queue storage + heartbeat + vision weights + VTON API key (không cần OOTDiffusion).",
         "operationId": "ready_health_ready_get",
         "responses": {
           "200": {
@@ -312,7 +312,7 @@
           "System"
         ],
         "summary": "Models",
-        "description": "Kiểm tra file local, không tải model và không tuyên bố inference thành công.",
+        "description": "Kiểm tra file local và trạng thái cấu hình Cloud VTON, không lộ khóa.",
         "operationId": "models_internal_v1_models_get",
         "responses": {
           "200": {
@@ -1244,13 +1244,281 @@
         ]
       }
     },
+    "/internal/v1/garments/analyze-color": {
+      "post": {
+        "tags": [
+          "Vision"
+        ],
+        "summary": "Analyze Garment Color",
+        "description": "Nhận diện nhanh màu chủ đạo, bảng màu và phân loại VTON từ ảnh sản phẩm.",
+        "operationId": "analyze_garment_color_internal_v1_garments_analyze_color_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_analyze_garment_color_internal_v1_garments_analyze_color_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request Entity Too Large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/garments/segment-realtime": {
+      "post": {
+        "tags": [
+          "Vision"
+        ],
+        "summary": "Segment Garment Realtime",
+        "description": "Bóc tách nền và tạo Agnostic Mask realtime bằng YOLOv8s-seg + SAM 2.",
+        "operationId": "segment_garment_realtime_internal_v1_garments_segment_realtime_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_segment_garment_realtime_internal_v1_garments_segment_realtime_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request Entity Too Large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported Media Type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
     "/internal/v1/products/analyze": {
       "post": {
         "tags": [
           "Jobs"
         ],
         "summary": "Analyze Product",
-        "description": "Enqueue phân tích catalog, không tự ghi MySQL hay công bố sản phẩm.",
+        "description": "Enqueue vào manifest AI; không sửa bảng catalog hay tự công bố sản phẩm.",
         "operationId": "analyze_product_internal_v1_products_analyze_post",
         "requestBody": {
           "content": {
@@ -2294,6 +2562,60 @@
         "title": "AssetResponse",
         "description": "Metadata an toàn, không lộ đường dẫn file nội bộ."
       },
+      "Body_analyze_garment_color_internal_v1_garments_analyze_color_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "title": "File"
+          },
+          "asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          }
+        },
+        "type": "object",
+        "title": "Body_analyze_garment_color_internal_v1_garments_analyze_color_post"
+      },
+      "Body_segment_garment_realtime_internal_v1_garments_segment_realtime_post": {
+        "properties": {
+          "garment_asset_id": {
+            "type": "string",
+            "title": "Garment Asset Id"
+          },
+          "reference_asset_id": {
+            "type": "string",
+            "title": "Reference Asset Id"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "subtype": {
+            "type": "string",
+            "title": "Subtype"
+          },
+          "garment_file": {
+            "type": "string",
+            "format": "binary",
+            "title": "Garment File"
+          },
+          "reference_file": {
+            "type": "string",
+            "format": "binary",
+            "title": "Reference File"
+          }
+        },
+        "type": "object",
+        "title": "Body_segment_garment_realtime_internal_v1_garments_segment_realtime_post"
+      },
       "Body_upload_asset_internal_v1_assets_post": {
         "properties": {
           "file": {
@@ -2369,6 +2691,33 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "progress": {
+            "type": "integer",
+            "title": "Progress",
+            "default": 0
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "stageMessage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stagemessage"
           },
           "createdAt": {
             "type": "string",
@@ -2631,6 +2980,153 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
             "title": "Garmentassetid"
+          },
+          "roomBackground": {
+            "anyOf": [
+              {
+                "type": "boolean",
+                "const": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roombackground"
+          },
+          "referenceAssetId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Referenceassetid"
+          },
+          "referenceAssetIds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "type": "array",
+                "maxItems": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Referenceassetids"
+          },
+          "catalogFit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalogfit"
+          },
+          "catalogLength": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cataloglength"
+          },
+          "catalogWaist": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalogwaist"
+          },
+          "productName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Productname"
+          },
+          "material": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Material"
+          },
+          "pattern": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pattern"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          },
+          "colorName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Colorname"
+          },
+          "colorHex": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Colorhex"
           },
           "vtonCategory": {
             "type": "string",

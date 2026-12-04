@@ -1,0 +1,58 @@
+# Custom Docker Image dành riêng cho GPU ảo Vast.ai (SSH Mode + CUDA 12.6.3 + PyTorch 2.8.0 + Python 3.10).
+# - Kế thừa trực tiếp image chính chủ Vast.ai (giữ nguyên SSH, Supervisor, CUDA 12.6, PyTorch 2.8.0).
+# - Gói sẵn toàn bộ requirements-gpu.txt + hf_transfer + 3 file weight nhẹ (474 MB: YOLO-Pose, DeepFashion2, SAM 2.1 Large).
+# - Tách riêng Qwen3-VL-4B-Instruct (~8.5 GB) để start_vast.sh kéo bằng hf_transfer (~15-20s) lúc khởi động.
+# - TUYỆT ĐỐI không đóng gói file .env hay API key vào image!
+ARG BASE_IMAGE=vastai/pytorch:2.8.0-cuda-12.6.3-py310-24.04-2026-11-20
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.source="https://github.com/VuKhanhNguyen/YoFaSoShopVTON_AIServices"
+LABEL org.opencontainers.image.description="YoFaSo Shop VTON AI Service GPU image for Vast.ai (PyTorch 2.8 cu126 + YOLO/SAM2 + hf_transfer)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    TZ=Asia/Ho_Chi_Minh
+
+# 1. Cài gói hệ thống còn thiếu cho OpenCV & tmux
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgl1 libglib2.0-0 tmux git curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Đặt mã nguồn & cấu hình vào /opt/yofaso-ai (tránh bị ẩn nếu Vast.ai/RunPod mount volume lên /workspace)
+WORKDIR /opt/yofaso-ai
+COPY requirements-api.txt requirements-gpu.txt pyproject.toml .env.example ./
+
+# 3. Tự dò đúng Python đã cài PyTorch của image vastai/pytorch, cài requirements-gpu.txt và kiểm tra import
+RUN PY_BIN="$(for p in /venv/main/bin/python /opt/conda/bin/python $(command -v python3) $(command -v python); do \
+        [ -x "$p" ] && "$p" -c "import torch" >/dev/null 2>&1 && { echo "$p"; break; }; \
+    done)" && \
+    test -n "$PY_BIN" && \
+    echo "$PY_BIN" > /opt/yofaso-python && \
+    echo "[BUILD] PyTorch Python: $PY_BIN" && \
+    "$PY_BIN" -m pip install --no-cache-dir --upgrade pip && \
+    "$PY_BIN" -m pip install --no-cache-dir -r /opt/yofaso-ai/requirements-gpu.txt && \
+    "$PY_BIN" -c "import torch, cv2, ultralytics, transformers, accelerate, fal_client, hf_transfer, fastapi, uvicorn; print('ALL GPU DEPS OK:', torch.__version__)"
+
+# 4. Bake sẵn 3 file weight nhẹ (tổng 474 MB) vào /opt/yofaso-weights
+RUN PY_BIN="$(cat /opt/yofaso-python)" && \
+    mkdir -p /opt/yofaso-weights/sam2 && \
+    curl -fL --retry 3 "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s-pose.pt" \
+         -o /opt/yofaso-weights/yolo26s-pose.pt && \
+    curl -fL --retry 3 "https://github.com/ultralytics/assets/releases/download/v8.3.0/sam2.1_l.pt" \
+         -o /opt/yofaso-weights/sam2/sam2.1_l.pt && \
+    "$PY_BIN" -c "from huggingface_hub import hf_hub_download; hf_hub_download('Bingsu/adetailer', 'deepfashion2_yolov8s-seg.pt', local_dir='/opt/yofaso-weights')" && \
+    ls -lh /opt/yofaso-weights /opt/yofaso-weights/sam2
+
+# 5. Copy mã nguồn ứng dụng & cài lệnh khởi động /usr/local/bin/yofaso-start.sh
+COPY api ./api
+COPY workers ./workers
+COPY scripts ./scripts
+RUN sed -i 's/\r$//' /opt/yofaso-ai/scripts/start_vast.sh && \
+    chmod +x /opt/yofaso-ai/scripts/start_vast.sh && \
+    cp /opt/yofaso-ai/scripts/start_vast.sh /usr/local/bin/yofaso-start.sh
+
+WORKDIR /workspace
+# Không ghi đè ENTRYPOINT/USER của vastai/pytorch để Vast.ai SSH Mode khởi động nguyên bản!

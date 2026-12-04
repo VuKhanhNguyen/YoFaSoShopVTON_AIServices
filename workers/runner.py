@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 from api.core.config import Settings
 from api.core.errors import ServiceError
-from api.core.store import Store, now
+from api.core.store import Store
 
 LOGGER = logging.getLogger("yofaso.worker")
 
@@ -32,19 +32,21 @@ def child_loop(config, connection):
         job = connection.recv()
         if job is None:
             return
+        def on_progress(pct, stage, message=None):
+            connection.send(("PROGRESS", pct, stage, message))
         try:
-            result = pipeline.run(job)
+            result = pipeline.run(job, progress_cb=on_progress)
             # Kiểm tra serialization ngay trong child để parent không chờ vô hạn.
             json.dumps(result, allow_nan=False)
-            connection.send((result, None))
+            connection.send(("DONE", result, None))
         except BaseException as exc:
             LOGGER.exception("job_failed jobId=%s", job["id"])
-            connection.send((None, error_data(exc)))
+            connection.send(("DONE", None, error_data(exc)))
 
 
 @contextmanager
 def worker_lock(root):
-    """Khóa OS tự giải phóng khi crash; dùng local filesystem, không NFS/SQLite network."""
+    """Khóa GPU cục bộ; API/worker dùng cùng volume trên một host."""
     root.mkdir(parents=True, exist_ok=True)
     handle = (root / "worker.lock").open("a+b")
     try:
@@ -74,15 +76,19 @@ class Worker:
         """Khởi tạo parent watchdog; child_target có thể thay khi test timeout."""
         self.settings = settings
         self.child_target = child_target
-        self.store = Store(settings.runtime_dir)
+        self.store = Store(settings)
         self.stop = threading.Event()
         self.process = self.connection = None
         self.pipeline = None
+        self.lease_connection = None
 
     def heartbeat(self):
         """Cho health/ready biết worker sống, không đồng nghĩa model GPU đã nghiệm thu."""
-        with self.store.connection() as db:
-            db.execute("INSERT OR REPLACE INTO worker VALUES(1,?,?)", (time.time(), self.settings.ai_mode))
+        self.write_heartbeat(time.time(), self.settings.ai_mode)
+
+    def write_heartbeat(self, timestamp, mode):
+        """Heartbeat ghi nguyên tử vào manifest trong khi worker giữ khóa OS."""
+        self.store.heartbeat(timestamp, mode, write=True)
 
     def shutdown_child(self):
         """Đóng child chắc chắn trước khi cấp GPU cho job tiếp theo."""
@@ -99,11 +105,15 @@ class Worker:
 
     def execute(self, job):
         """Mock chạy nhẹ trực tiếp; real ở child có giới hạn thời gian ngoài CUDA."""
+        def push_progress(pct, stage, message=None):
+            if job.get("claim_token"):
+                self.store.progress(job["id"], claim_token=job["claim_token"], progress=pct, stage=stage, stage_message=message)
+
         if self.settings.ai_mode == "mock":
             from api.services.pipeline import Pipeline
             if self.pipeline is None:
                 self.pipeline = Pipeline(self.settings)
-            return self.pipeline.run(job)
+            return self.pipeline.run(job, progress_cb=push_progress)
         if self.process is None or not self.process.is_alive():
             self.shutdown_child()
             context = mp.get_context("spawn")
@@ -112,15 +122,24 @@ class Worker:
             self.process.start()
             child.close()
         self.connection.send(job)
-        deadline = time.monotonic() + self.settings.job_timeout_seconds
+        timeout = (self.settings.vton_job_timeout_seconds if job["kind"] == "TRY_ON"
+                   else self.settings.job_timeout_seconds)
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self.stop.is_set():
             self.heartbeat()
             if self.connection.poll(min(1, max(.01, deadline - time.monotonic()))):
                 try:
-                    result, error = self.connection.recv()
+                    msg = self.connection.recv()
                 except EOFError as exc:
                     self.shutdown_child()
                     raise ServiceError("WORKER_PROCESS_DIED", "Tiến trình GPU đã dừng.", 503, retryable=True) from exc
+                if isinstance(msg, tuple) and len(msg) >= 1 and msg[0] == "PROGRESS":
+                    push_progress(msg[1], msg[2], msg[3] if len(msg) > 3 else None)
+                    continue
+                if isinstance(msg, tuple) and len(msg) == 3 and msg[0] == "DONE":
+                    _, result, error = msg
+                else:
+                    result, error = msg
                 if error:
                     raise ServiceError(error["errorCode"], error["message"], details=error.get("details"), retryable=error["retryable"])
                 return result
@@ -135,21 +154,22 @@ class Worker:
         job = self.store.claim()
         if not job:
             return False
+        started = time.perf_counter()
         try:
             result = self.execute(job)
+            result["processingSeconds"] = round(time.perf_counter() - started, 2)
             json.dumps(result, allow_nan=False)
-            self.store.finish(job["id"], result=result)
+            self.heartbeat()
+            self.store.finish(job["id"], claim_token=job["claim_token"], result=result)
         except BaseException as exc:
             LOGGER.exception("job_failed jobId=%s", job["id"])
-            self.store.finish(job["id"], error=error_data(exc))
+            self.store.finish(job["id"], claim_token=job["claim_token"], error=error_data(exc))
         return True
 
     def serve(self):
         """Khôi phục PROCESSING bị ngắt sau crash; không tự chạy lại GPU job cũ."""
         with worker_lock(self.settings.runtime_dir):
-            with self.store.connection() as db:
-                error = json.dumps({"errorCode": "WORKER_INTERRUPTED", "message": "Worker đã dừng giữa chừng; có thể retry.", "retryable": True})
-                db.execute("UPDATE jobs SET status='FAILED',error=?,updated_at=? WHERE status='PROCESSING'", (error, now()))
+            self.store.recover()
             try:
                 while not self.stop.is_set():
                     self.heartbeat()
@@ -157,8 +177,10 @@ class Worker:
                         self.stop.wait(self.settings.worker_poll_seconds)
             finally:
                 self.shutdown_child()
-                with self.store.connection() as db:
-                    db.execute("DELETE FROM worker WHERE id=1")
+                try:
+                    self.write_heartbeat(None, None)
+                finally:
+                    self.lease_connection = None
 
 
 def main():

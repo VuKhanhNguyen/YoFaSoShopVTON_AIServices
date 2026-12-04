@@ -14,7 +14,6 @@ from api.application import create_app
 from api.core.config import Settings
 from api.core.errors import ServiceError
 from api.core.store import Store
-from api.services.pipeline import gate_candidate
 from api.services.routing import category_for
 from workers.runner import Worker
 
@@ -53,7 +52,7 @@ def test_upload_metadata_content_delete(client, upload):
     assert client.get(asset["contentUrl"]).status_code == 404
 
 
-@pytest.mark.parametrize("method,path", [("post", "/persons/validate"), ("post", "/routing/preview"), ("post", "/products/analyze"), ("post", "/try-on/jobs"), ("post", "/jobs/missing/cancel"), ("post", "/jobs/missing/retry"), ("delete", "/assets/missing")])
+@pytest.mark.parametrize("method,path", [("post", "/persons/validate"), ("post", "/routing/preview"), ("post", "/garments/analyze-color"), ("post", "/products/analyze"), ("post", "/try-on/jobs"), ("post", "/jobs/missing/cancel"), ("post", "/jobs/missing/retry"), ("delete", "/assets/missing")])
 def test_write_auth_required(client, method, path):
     """Các thao tác ghi cũng phải xác thực trước khi tác động queue/storage."""
     response = client.request(method, PREFIX + path, headers={"X-Internal-API-Key": "wrong"}, json={})
@@ -103,20 +102,20 @@ def test_validate_person_route(client, upload):
     assert client.post(PREFIX + "/persons/validate", json={"assetId": "missing"}).status_code == 404
 
 
-@pytest.mark.parametrize("category,subtype,length,frame,accepted,model", [
-    ("upper_body", "sling", "UNKNOWN", "half_body", True, "hd"),
-    ("lower_body", "trousers", "LONG", "half_body", False, "dc"),
-    ("lower_body", "shorts", "SHORT", "three_quarter", True, "dc"),
-    ("lower_body", "skirt", "UNKNOWN", "half_body", False, "dc"),
-    ("dress", "sling_dress", "LONG", "full_body", True, "dc"),
-    ("dress", "sling_dress", "SHORT", "invalid", False, "dc"),
+@pytest.mark.parametrize("category,subtype,length,frame,accepted", [
+    ("upper_body", "sling", "UNKNOWN", "half_body", True),
+    ("lower_body", "trousers", "LONG", "half_body", False),
+    ("lower_body", "shorts", "SHORT", "three_quarter", True),
+    ("lower_body", "skirt", "UNKNOWN", "half_body", False),
+    ("dress", "sling_dress", "LONG", "full_body", True),
+    ("dress", "sling_dress", "SHORT", "invalid", False),
 ])
-def test_routing(client, category, subtype, length, frame, accepted, model):
-    """Bảo vệ rule đồ dài/category từ tài liệu thay vì chỉ test happy path áo."""
+def test_routing(client, category, subtype, length, frame, accepted):
+    """Bảo vệ rule đồ dài/category từ tài liệu trước khi gọi Cloud VTON."""
     response = client.post(PREFIX + "/routing/preview", json={"vtonCategory": category, "garmentSubtype": subtype, "garmentLength": length, "personFrame": frame})
     assert response.status_code == 200
     assert response.json()["accepted"] is accepted
-    assert response.json()["modelType"] == model
+    assert response.json()["modelType"] == "fashn_v16"
 
 
 def test_category_mismatch_and_unknown_fields(client, tryon_payload):
@@ -125,6 +124,20 @@ def test_category_mismatch_and_unknown_fields(client, tryon_payload):
     assert client.post(PREFIX + "/try-on/jobs", json={**tryon_payload, "personImageUrl": "http://169.254.169.254"}).status_code == 422
     assert client.post(PREFIX + "/try-on/jobs", json={**tryon_payload, "sessionId": "../secret"}).status_code == 422
     assert client.post(PREFIX + "/try-on/jobs", json={**tryon_payload, "samples": 10}).status_code == 422
+
+
+def test_tryon_reference_is_role_checked_and_retained(client, upload, tryon_payload):
+    endpoint = PREFIX + "/try-on/jobs"
+    wrong = {**tryon_payload, "referenceAssetId": tryon_payload["garmentAssetId"]}
+    assert client.post(endpoint, json=wrong).status_code == 422
+    reference = upload("reference")["assetId"]
+    detail_reference = upload("reference")["assetId"]
+    body = {**tryon_payload, "referenceAssetIds": [reference, detail_reference],
+            "catalogFit": "SUONG_VUA", "catalogLength": "AO_TIEU_CHUAN"}
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 202, response.text
+    assert client.delete(PREFIX + f"/assets/{reference}").status_code == 409
+    assert client.delete(PREFIX + f"/assets/{detail_reference}").status_code == 409
 
 
 def test_job_end_to_end_mock(client, app, settings, tryon_payload):
@@ -176,7 +189,7 @@ def test_cancel_retry_queue_and_persistence(client, settings, tryon_payload):
     assert client.post(PREFIX + "/try-on/jobs", json={**tryon_payload, "sessionId": "TD2"}).status_code == 429
     assert client.post(PREFIX + f"/jobs/{job['jobId']}/cancel").json()["status"] == "CANCELLED"
     assert client.post(PREFIX + f"/jobs/{job['jobId']}/cancel").status_code == 200
-    assert Store(settings.runtime_dir).job(job["jobId"])["status"] == "CANCELLED"
+    assert Store(settings).job(job["jobId"])["status"] == "CANCELLED"
     assert client.get(PREFIX + "/jobs/not-found").status_code == 404
     assert client.post(PREFIX + "/jobs/not-found/retry").status_code == 404
 
@@ -184,12 +197,12 @@ def test_cancel_retry_queue_and_persistence(client, settings, tryon_payload):
 def test_transient_retry(client, settings, tryon_payload):
     """Retry chỉ lỗi tạm và không vượt attempts; transaction không enqueue trùng."""
     row = client.post(PREFIX + "/try-on/jobs", json=tryon_payload).json()
-    store = Store(settings.runtime_dir)
+    store = Store(settings)
     claimed = store.claim()
-    store.finish(claimed["id"], error={"errorCode": "JOB_TIMEOUT", "retryable": True})
+    store.finish(claimed["id"], claim_token=claimed["claim_token"], error={"errorCode": "JOB_TIMEOUT", "retryable": True})
     assert client.post(PREFIX + f"/jobs/{row['jobId']}/retry").json()["status"] == "QUEUED"
-    store.claim()
-    store.finish(claimed["id"], error={"errorCode": "JOB_TIMEOUT", "retryable": True})
+    claimed = store.claim()
+    store.finish(claimed["id"], claim_token=claimed["claim_token"], error={"errorCode": "JOB_TIMEOUT", "retryable": True})
     assert client.post(PREFIX + f"/jobs/{row['jobId']}/retry").status_code == 409
 
 
@@ -220,34 +233,38 @@ def test_rate_limit(settings):
 def test_security_config(settings):
     """Không cho chạy production/mock, không khởi động với khóa mẫu."""
     with pytest.raises(ValueError):
-        Settings(_env_file=None, ai_internal_api_key="CHANGE_ME")
+        Settings(_env_file=None, ai_mysql_password="test-password", ai_internal_api_key="CHANGE_ME")
     with pytest.raises(ValueError):
-        Settings(_env_file=None, ai_internal_api_key="k" * 40, app_env="production", ai_mode="mock")
+        Settings(_env_file=None, ai_mysql_password="test-password", ai_internal_api_key="k" * 40, app_env="production", ai_mode="mock")
     with pytest.raises(ValueError):
-        Settings(_env_file=None, ai_internal_api_key="k" * 40, ai_mode="real", embedded_worker=True)
+        Settings(_env_file=None, ai_mysql_password="test-password", ai_internal_api_key="k" * 40, ai_mode="real", embedded_worker=True)
+
+
+def test_genlook_keep_for_days_reads_env_and_validates(tmp_path, monkeypatch):
+    """Đọc GENLOOK_KEEP_FOR_DAYS từ .env (dạng chuỗi) phải ép được về int 1/3/7 và chặn giá trị ngoài tập."""
+    monkeypatch.delenv("GENLOOK_KEEP_FOR_DAYS", raising=False)
+    base = {"ai_internal_api_key": "k" * 40, "app_env": "test", "ai_mode": "mock", "embedded_worker": False}
+    for raw, expected in (("1", 1), ("3", 3), ("7", 7)):
+        env_file = tmp_path / f".env.{raw}"
+        env_file.write_text(f"GENLOOK_KEEP_FOR_DAYS={raw}\n", encoding="utf-8")
+        cfg = Settings(_env_file=env_file, **base)
+        assert cfg.genlook_keep_for_days == expected
+        assert isinstance(cfg.genlook_keep_for_days, int)
+    for bad in ("2", "0", "abc"):
+        env_file = tmp_path / f".env.bad.{bad}"
+        env_file.write_text(f"GENLOOK_KEEP_FOR_DAYS={bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            Settings(_env_file=env_file, **base)
 
 
 def test_concurrent_idempotency(client, settings, tryon_payload):
     """20 caller cùng submit qua DB chỉ tạo một job (không đo throughput inference)."""
     client.post(PREFIX + "/try-on/jobs", json=tryon_payload)
-    store = Store(settings.runtime_dir)
+    store = Store(settings)
     payload = __import__("api.schemas", fromlist=["TryOnRequest"]).TryOnRequest(**tryon_payload).model_dump(by_alias=True)
     with ThreadPoolExecutor(max_workers=10) as pool:
         rows = list(pool.map(lambda _: store.submit("TRY_ON", "TD001", payload, [tryon_payload["personAssetId"], tryon_payload["garmentAssetId"]], "mock", 20), range(20)))
     assert len({row["id"] for row in rows}) == 1
-
-
-@pytest.mark.parametrize("category,subtype,outside,body,limb,expected", [
-    ("upper_body", "sling", .9, .9, .2, False),
-    ("dress", "sling_dress", .9, .1, .9, False),
-    ("lower_body", "shorts", .2, .9, .9, False),
-    ("upper_body", "long_sleeved_shirt", .9, .9, .1, True),
-    ("dress", "long_sleeved_dress", .9, .9, .1, True),
-])
-def test_artifact_gate(category, subtype, outside, body, limb, expected):
-    """Candidate màu khớp nhưng tay hỏng phải fail; dài tay được che tay hợp lệ."""
-    assert gate_candidate(category, subtype, outside, body, limb, 3) is expected
-    assert not gate_candidate(category, subtype, outside, body, limb, 0)
 
 
 def test_labels():
@@ -255,6 +272,23 @@ def test_labels():
     assert category_for("short sleeve top") == "upper_body"
     with pytest.raises(ServiceError):
         category_for("unknown")
+
+
+def test_analyze_garment_color(client, upload, image_bytes):
+    """Test nhận diện màu sản phẩm bằng file và bằng asset_id."""
+    garment = upload(role="garment")
+    res_asset = client.post(PREFIX + "/garments/analyze-color", data={"asset_id": garment["assetId"]})
+    assert res_asset.status_code == 200
+    data_asset = res_asset.json()
+    assert "dominantColor" in data_asset
+    assert "palette" in data_asset
+    assert isinstance(data_asset["palette"], list)
+
+    res_file = client.post(PREFIX + "/garments/analyze-color", files={"file": ("sample.png", image_bytes, "image/png")})
+    assert res_file.status_code == 200
+    data_file = res_file.json()
+    assert "dominantColor" in data_file
+    assert "palette" in data_file
 
 
 def test_openapi_valid_and_frozen(client):

@@ -3,10 +3,12 @@ import threading
 import time
 
 import pytest
+from PIL import Image
 
 from api.core.errors import ServiceError
 from api.core.store import Store
 from api.services.pipeline import Pipeline
+from api.services.assets import person_rgb
 from api.services.vision import Vision
 from scripts.cleanup_runtime import cleanup
 from workers.runner import Worker, error_data, worker_lock
@@ -17,14 +19,24 @@ def slow_child(config, connection):
     time.sleep(10)
 
 
-def test_real_watchdog_terminates_child(settings):
+def test_person_alpha_uses_neutral_background():
+    source = Image.new("RGBA", (2, 1), (90, 80, 70, 0))
+    source.putpixel((1, 0), (90, 80, 70, 255))
+    assert list(person_rgb(source).getdata()) == [(248, 248, 248), (90, 80, 70)]
+
+
+@pytest.mark.parametrize("kind,setting", [
+    ("TRY_ON", "vton_job_timeout_seconds"),
+    ("PRODUCT_ANALYSIS", "job_timeout_seconds"),
+])
+def test_real_watchdog_terminates_child(settings, kind, setting):
     """Test cơ chế timeout bằng process thật nhưng không nạp GPU/model."""
     settings.ai_mode = "real"
-    settings.job_timeout_seconds = 1
+    setattr(settings, setting, 1)
     worker = Worker(settings, child_target=slow_child)
     try:
         with pytest.raises(ServiceError) as exc:
-            worker.execute({"id": "timeout-fixture"})
+            worker.execute({"id": "timeout-fixture", "kind": kind})
         assert exc.value.code == "JOB_TIMEOUT"
         assert worker.process is None and worker.connection is None
     finally:
@@ -34,7 +46,7 @@ def test_real_watchdog_terminates_child(settings):
 def test_worker_restart_recovery(settings, client, tryon_payload):
     """Job active sau crash phải FAILED/RETRYABLE thay vì treo PROCESSING mãi."""
     row = client.post("/internal/v1/try-on/jobs", json=tryon_payload).json()
-    store = Store(settings.runtime_dir)
+    store = Store(settings)
     store.claim()
     worker = Worker(settings)
     thread = threading.Thread(target=worker.serve)
@@ -76,8 +88,9 @@ def test_retention(settings, client, upload, tryon_payload):
     """Chỉ terminal job và asset hết hạn được xóa; ảnh input job queued được giữ."""
     unused = upload()["assetId"]
     job = client.post("/internal/v1/try-on/jobs", json=tryon_payload).json()
-    with Store(settings.runtime_dir).connection() as db:
-        db.execute("UPDATE assets SET created_at='2000-01-01T00:00:00+00:00'")
+    with Store(settings).state() as state:
+        for row in state["assets"].values():
+            row["created_at"] = "2000-01-01T00:00:00+00:00"
     preview = cleanup(settings, apply=False)
     assert preview["unreferencedExpiredAssets"] == 1
     assert client.get(f"/internal/v1/assets/{unused}").status_code == 200
@@ -85,8 +98,9 @@ def test_retention(settings, client, upload, tryon_payload):
     assert client.get(f"/internal/v1/assets/{unused}").status_code == 404
     assert client.get(f"/internal/v1/assets/{tryon_payload['personAssetId']}").status_code == 200
     client.post(f"/internal/v1/jobs/{job['jobId']}/cancel")
-    with Store(settings.runtime_dir).connection() as db:
-        db.execute("UPDATE jobs SET updated_at='2000-01-01T00:00:00+00:00'")
+    with Store(settings).state() as state:
+        for row in state["jobs"].values():
+            row["updated_at"] = "2000-01-01T00:00:00+00:00"
     cleanup(settings, apply=True)
     assert client.get(f"/internal/v1/jobs/{job['jobId']}").status_code == 404
 
