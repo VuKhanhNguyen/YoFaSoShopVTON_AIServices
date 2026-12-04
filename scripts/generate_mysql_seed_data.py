@@ -8,6 +8,7 @@ import sys
 import os
 import re
 import json
+import unicodedata
 from pathlib import Path
 
 # Đảm bảo UTF-8
@@ -22,6 +23,27 @@ def escape_sql(val):
     val_str = str(val)
     val_str = val_str.replace("\\", "\\\\").replace("'", "''")
     return f"'{val_str}'"
+
+
+def strip_vietnamese_accents(text: str) -> str:
+    text = text.replace("đ", "d").replace("Đ", "D")
+    normalized = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+
+
+def build_category_code(category_name: str) -> str:
+    cleaned = re.sub(r"\s+(nam|nữ|nu)\s*$", "", category_name.strip(), flags=re.IGNORECASE).strip()
+    words = re.findall(r"[A-Za-z0-9]+", strip_vietnamese_accents(cleaned or category_name))
+    return "".join(w[0].upper() for w in words) or "SP"
+
+
+def build_color_sku_token(color_name: str, max_len: int = 15) -> str:
+    token = re.sub(r"[^A-Za-z0-9]", "", strip_vietnamese_accents(color_name)).upper()
+    return (token or "DEF")[:max_len]
+
+
+def format_product_seq(sp_idx: int) -> str:
+    return f"{sp_idx:03d}" if sp_idx <= 999 else str(sp_idx)
 
 
 def main():
@@ -152,6 +174,19 @@ def main():
         ("DM000031", "Đầm liền thân", "DM000007", "Đầm xòe, đầm suông, đầm dạ hội quý phái", 3),
     ]
 
+    dm_name_map = {dm[0]: dm[1] for dm in danh_muc}
+    dm_parent_map = {dm[0]: dm[2] for dm in danh_muc}
+
+    def resolve_gender_flag(dm_id: str) -> str:
+        cur = dm_id
+        while cur:
+            if cur == "DM000001":
+                return "M"
+            if cur == "DM000002":
+                return "W"
+            cur = dm_parent_map.get(cur)
+        return "W"
+
     # Map category path -> category ID
     CAT_MAP = {
         "Male/AoNam/AoGile_Vest": "DM000008",
@@ -238,9 +273,9 @@ def main():
             elif "MIDI_QUA_GOI" in add_txt: chieu_dai = "MIDI_QUA_GOI"
             elif "DAI_CHAM_GOT" in add_txt: chieu_dai = "DAI_CHAM_GOT"
 
-            if "HOA_VAN_NHO" in add_txt: hoa_tiet = "HOA_VAN_NHO"
-            elif "HOA_TO_BAN" in add_txt: hoa_tiet = "HOA_TO_BAN"
-            elif "KE_SOC_TAM" in add_txt: hoa_tiet = "KE_SOC_TAM"
+            if "HOA_TIET_NHO" in add_txt or "HOA_VAN_NHO" in add_txt: hoa_tiet = "HOA_TIET_NHO"
+            elif "HOA_TIET_LON" in add_txt or "HOA_TO_BAN" in add_txt: hoa_tiet = "HOA_TIET_LON"
+            elif "KE_SOC" in add_txt: hoa_tiet = "KE_SOC"
             elif "KE_CARO" in add_txt: hoa_tiet = "KE_CARO"
             elif "IN_HINH" in add_txt: hoa_tiet = "IN_HINH"
 
@@ -430,16 +465,19 @@ def main():
             bt_id = f"BT{bt_idx:08d}"
             bt_idx += 1
 
-            clean_col = re.sub(r'[^a-zA-Z0-9]', '', c_name)[:6].upper() or "DEF"
-            slug_short = slug[:10].replace("-", "").upper()
+            gender_flag = resolve_gender_flag(dm_id)
+            cat_code = build_category_code(dm_name_map.get(dm_id, ""))
+            seq_str = format_product_seq(sp_idx)
+            clean_col = build_color_sku_token(c_name, max_len=15)
 
-            # Sinh SKU đảm bảo duy nhất 100% trên toàn hệ thống
-            base_sku = f"SKU-{slug_short}-{clean_col}-{target_size}-{sp_idx:03d}"
-            sku = base_sku
+            # Sinh SKU chuẩn YFS-{W|M}-{DM}-{SO}-{MAU}-{SIZE}, đảm bảo duy nhất 100%
+            base_sku = f"YFS-{gender_flag}-{cat_code}-{seq_str}-{clean_col}-{target_size}"
+            sku = base_sku[:50]
             sku_counter = 1
             while sku in global_used_skus:
                 sku_counter += 1
-                sku = f"{base_sku}-V{sku_counter:02d}"
+                suffix = f"-V{sku_counter:02d}"
+                sku = f"{base_sku[:50 - len(suffix)]}{suffix}"
             global_used_skus.add(sku)
 
             gia_ban = base_price + (v_i * 20000)

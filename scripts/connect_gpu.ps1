@@ -1,4 +1,4 @@
-﻿# Lấy host/port/key từ .env laptop; -Tunnel giữ cửa sổ mở để forward API cho cả Local và Docker Desktop.
+# Lấy host/port/key từ .env laptop; -Tunnel giữ cửa sổ mở để forward API cho cả Local và Docker Desktop.
 param([switch]$Tunnel)
 $serviceRoot = Split-Path -Parent $PSScriptRoot
 $gpuConfig = @{}
