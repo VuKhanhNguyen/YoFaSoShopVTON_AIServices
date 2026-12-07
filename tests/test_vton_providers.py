@@ -15,7 +15,10 @@ from api.core.errors import ServiceError
 from api.core.store import Store
 from api.services.pipeline import Pipeline, prepare_garment_canvas
 from api.services.vton_providers import (
+    _build_genlook_product,
+    _build_kling_prompt,
     _download_result_image,
+    classify_outerwear_kind,
     render_vton,
     resolve_fashn_category,
     resolve_garment_photo_type,
@@ -536,5 +539,162 @@ def test_fashn_progress_ticker_advances_monotonically_and_stops(settings, tmp_pa
     render_pcts = [p for p, st in events if st == "VTON_RENDER"]
     assert len(render_pcts) >= 2 and max(render_pcts) <= 80
     assert events[-1] == (84, "DOWNLOADING")
+
+
+def test_outerwear_classification_matches_real_catalog_without_false_positives():
+    """Nhận diện đúng gile/blazer/cardigan/jacket (kể cả khi subtype bị gắn long_sleeved_shirt) và loại trừ áo thun không tay / áo giả vest / đầm."""
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO GILE TUYTXI 2 LỚP CỔ TRÒN", "garmentSubtype": "vest"}) == "gile"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO GILE NỮ VẢI TUYTXI CỔ HAI VE LIỀN", "garmentSubtype": "vest"}) == "gile"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO CARDIGAN SLIMME NỮ CỔ TRÒN ĐÓNG CÚC FORM FITTED", "garmentSubtype": "long_sleeved_shirt"}) == "cardigan"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO CARDIGAN DÁNG DÀI HỌA TIẾT", "garmentSubtype": "long_sleeved_shirt"}) == "cardigan"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO VEST NAM KẺ Ô FITTED", "garmentSubtype": "long_sleeved_shirt"}) == "blazer"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO BLAZER NAM KNITTING FORM REGULAR", "garmentSubtype": "long_sleeved_outwear"}) == "blazer"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO KHOÁC JEANS NAM", "garmentSubtype": "long_sleeved_outwear"}) == "jacket"
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO VEST KHÔNG TAY NỮ", "garmentSubtype": "vest"}) == "gile"
+
+    # Không nhận nhầm áo thun không tay (subtype=vest), áo giả vest phối sơ mi liền, áo hoodie hoặc đầm vest
+    assert classify_outerwear_kind("upper_body", {"productName": "AIRISM COTTON ÁO THUN KHÔNG TAY", "garmentSubtype": "vest"}) is None
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO XUÂN HÈ KIỂU 2 HÀNG CÚC PHỐI SƠ MI CỔ NƠ", "garmentSubtype": "long_sleeved_shirt"}) is None
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO GIẢ VEST NỮ THANH LỊCH", "garmentSubtype": "long_sleeved_shirt"}) is None
+    assert classify_outerwear_kind("upper_body", {"productName": "ÁO HOODIE NAM VẢI NỈ CHÂN CUA FORM BOXY", "garmentSubtype": "long_sleeved_shirt"}) is None
+    assert classify_outerwear_kind("dress", {"productName": "Đầm vest nữ dáng dài", "garmentSubtype": "vest_dress"}) is None
+
+
+def test_genlook_product_description_respects_outerwear_photo_neckline_and_translates_enums():
+    """Genlook description giữ áo trong tự nhiên, KHÔNG ép rãnh chữ V trên áo cổ tròn và bỏ Subtype long_sleeved_shirt gây mâu thuẫn."""
+    # 1. Áo gile đen cổ tròn không tay (SP00000001)
+    title_gile, desc_gile = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "ÁO GILE TUYTXI 2 LỚP CỔ TRÒN",
+            "garmentSubtype": "vest",
+            "colorName": "Đen",
+            "material": "Vải tuytxi cao cấp",
+            "pattern": "VAI_TRON",
+            "catalogFit": "OM_SAT",
+            "catalogLength": "AO_CROPTOP",
+        },
+    )
+    assert title_gile == "ÁO GILE TUYTXI 2 LỚP CỔ TRÒN"
+    assert "layered OVER" in desc_gile
+    assert "armholes" in desc_gile
+    assert "do not invent a V-neck" in desc_gile
+    assert "OM_SAT" not in desc_gile and "slim fitted" in desc_gile
+    assert "Subtype:" not in desc_gile
+
+    # 2. Áo cardigan hồng cổ V (SP00000014) dù DB gắn long_sleeved_shirt
+    _, desc_cardigan = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "ÁO CARDIGAN DÁNG DÀI HỌA TIẾT",
+            "garmentSubtype": "long_sleeved_shirt",
+            "colorName": "Hồng pastel",
+            "catalogFit": "SUONG_VUA",
+            "catalogLength": "AO_DANG_DAI",
+        },
+    )
+    assert "layered OVER" in desc_cardigan
+    assert "do not turn a closed or round neckline into a V-neck" in desc_cardigan
+    assert "long_sleeved_shirt" not in desc_cardigan
+    assert "regular fit" in desc_cardigan and "longline" in desc_cardigan
+
+    # 3. Áo blazer kẻ ô (SP00000067) dù DB gắn long_sleeved_shirt
+    _, desc_blazer = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "ÁO VEST NAM KẺ Ô FITTED",
+            "garmentSubtype": "long_sleeved_shirt",
+            "pattern": "KE_CARO",
+            "catalogFit": "OM_SAT",
+        },
+    )
+    assert "blazer" in desc_blazer.lower()
+    assert "inner back lining" in desc_blazer
+    assert "plaid/checkered" in desc_blazer
+    assert "long_sleeved_shirt" not in desc_blazer
+
+    # 4. Áo thun không tay (SP00000094) vẫn giữ Upper-body top thông thường
+    _, desc_tank = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "AIRISM COTTON ÁO THUN KHÔNG TAY",
+            "garmentSubtype": "vest",
+            "catalogFit": "SUONG_VUA",
+        },
+    )
+    assert desc_tank.startswith("Upper-body top.")
+    assert "layered OVER" not in desc_tank
+
+
+def test_genlook_layer_mode_metadata_and_kling_outerwear_prompt(settings, tmp_path):
+    """render_genlook trả layerMode=outerwear + outerwearKind cho cardigan và layerMode=replace cho đầm; Kling prompt đổi sang Layer OVER."""
+    import json
+
+    import httpx
+
+    settings.vton_provider = "genlook"
+    settings.genlook_api_key = SecretStr("gk_layer_test")
+    person_p = tmp_path / "person.png"
+    garment_p = tmp_path / "garment.png"
+    Image.new("RGB", (256, 384), "white").save(person_p)
+    Image.new("RGB", (256, 384), "pink").save(garment_p)
+
+    sent_payloads = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, **kwargs):
+            if url.endswith("/images/upload"):
+                return _Resp({"imageId": "ephemeral/p1"})
+            sent_payloads.append(json.loads(kwargs["data"]["data"]))
+            return _Resp({"generationId": "gen_outer_1", "status": "COMPLETED", "resultImageUrl": "https://storage.googleapis.com/g/ok.png"})
+
+    with (
+        patch.object(httpx, "Client", _Client),
+        patch("api.services.vton_providers._download_result_image", return_value=Image.new("RGB", (800, 1200), "pink")),
+    ):
+        _, meta_cardigan = render_vton(
+            person_p,
+            garment_p,
+            "upper_body",
+            {"productName": "ÁO CARDIGAN DÁNG DÀI HỌA TIẾT", "garmentSubtype": "long_sleeved_shirt"},
+            settings,
+        )
+        _, meta_dress = render_vton(
+            person_p,
+            garment_p,
+            "dress",
+            {"productName": "Đầm midi xếp ly", "garmentSubtype": "long_sleeved_dress"},
+            settings,
+        )
+
+    assert meta_cardigan["layerMode"] == "outerwear"
+    assert meta_cardigan["outerwearKind"] == "cardigan"
+    assert "layered OVER" in sent_payloads[0]["products"][0]["description"]
+    assert meta_dress["layerMode"] == "replace"
+    assert "outerwearKind" not in meta_dress
+
+    kling_outer = _build_kling_prompt("upper_body", {"productName": "ÁO GILE TUYTXI 2 LỚP CỔ TRÒN", "garmentSubtype": "vest"})
+    kling_shirt = _build_kling_prompt("upper_body", {"productName": "Áo sơ mi trắng", "garmentSubtype": "long_sleeved_shirt"})
+    assert "OVER the person's existing inner top" in kling_outer and "do not invent a V-neck" in kling_outer
+    assert "Replace only the clothing" in kling_shirt
+
 
 
