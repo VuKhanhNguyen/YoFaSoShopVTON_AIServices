@@ -490,6 +490,9 @@ def test_genlook_202_polling_errors_and_health_ready(settings, tmp_path):
         assert ready.status_code == 200 and ready.json()["vtonProvider"] == "genlook"
         cfg = c.get("/internal/v1/config-check")
         assert cfg.status_code == 200 and cfg.json()["vtonReady"] is True and cfg.json()["genlookCrop"] is False
+        assert cfg.json()["genlookUseReferenceImage"] is True
+        assert cfg.json()["genlookBleedGuardEnabled"] is True
+        assert cfg.json()["fashnFallbackReady"] is False
         assert "gk_poll_secret" not in cfg.text
 
 
@@ -695,6 +698,360 @@ def test_genlook_layer_mode_metadata_and_kling_outerwear_prompt(settings, tmp_pa
     kling_shirt = _build_kling_prompt("upper_body", {"productName": "Áo sơ mi trắng", "garmentSubtype": "long_sleeved_shirt"})
     assert "OVER the person's existing inner top" in kling_outer and "do not invent a V-neck" in kling_outer
     assert "Replace only the clothing" in kling_shirt
+
+
+def test_genlook_region_preservation_prompt_and_waist_mapping():
+    """Description cho Genlook khóa chặt vùng giữ nguyên đồ gốc, xử lý áo peplum/ren và dịch LoaiCapQuan sạch."""
+    _, desc_peplum = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "Áo kiểu ren trắng kem dáng peplum tay phồng",
+            "garmentSubtype": "short_sleeved_shirt",
+            "colorName": "Trắng kem",
+            "material": "Ren cotton",
+            "catalogFit": "OM_SAT",
+            "catalogLength": "AO_TIEU_CHUAN",
+            "catalogWaist": "KHONG_AP_DUNG",
+        },
+        has_reference_image=True,
+    )
+    assert desc_peplum.startswith("Upper-body top.")
+    assert "Top ONLY (NOT a dress" in desc_peplum
+    assert "preserve the person's existing lower-body garment" in desc_peplum
+    assert "do NOT recolor or whiten" in desc_peplum
+    assert "Image 2 is a cropped on-model reference" in desc_peplum
+    assert "KHONG_AP_DUNG" not in desc_peplum
+
+    # SP00000019 thực tế trong seed.sql: "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ"
+    _, desc_sp19 = _build_genlook_product(
+        "upper_body",
+        {
+            "productName": "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ",
+            "garmentSubtype": "short_sleeved_shirt",
+            "material": "Vải Thô Cao Cấp: 85% Tencel, 15% Polyester",
+            "catalogFit": "OM_SAT",
+            "catalogLength": "AO_TIEU_CHUAN",
+            "catalogWaist": "KHONG_AP_DUNG",
+        },
+    )
+    assert "do NOT recolor or whiten" in desc_sp19
+
+    _, desc_bottom = _build_genlook_product(
+        "lower_body",
+        {
+            "productName": "Chân váy xếp ly cạp cao",
+            "garmentSubtype": "skirt",
+            "catalogWaist": "CAP_CAO",
+            "catalogLength": "NGAN_TREN_GOI",
+        },
+    )
+    assert "Bottom ONLY" in desc_bottom
+    assert "preserve the person's existing upper-body shirt/top" in desc_bottom
+    assert "Waist: high-waisted" in desc_bottom
+
+
+def test_genlook_multipart_sends_cropped_reference_image_as_second_product_image(settings, tmp_path):
+    """render_genlook gửi ảnh cutout (product) + ảnh ref đã crop (product_ref) trong cùng mảng products[0].images."""
+    import json
+
+    import httpx
+
+    settings.vton_provider = "genlook"
+    settings.genlook_api_key = SecretStr("gk_ref_test")
+    person_p = tmp_path / "person.png"
+    garment_p = tmp_path / "garment.png"
+    ref_p = tmp_path / "reference.png"
+    Image.new("RGB", (300, 500), "white").save(person_p)
+    Image.new("RGB", (256, 384), "beige").save(garment_p)
+    Image.new("RGB", (240, 320), "ivory").save(ref_p)
+
+    captured = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, headers=None, files=None, data=None):
+            captured.append((url, sorted((files or {}).keys()), data))
+            if url.endswith("/images/upload"):
+                return _Resp({"imageId": "ephemeral/p_ref"})
+            return _Resp({"generationId": "gen_ref_1", "status": "COMPLETED", "resultImageUrl": "https://storage.googleapis.com/g/ok.png"})
+
+    with (
+        patch.object(httpx, "Client", _Client),
+        patch("api.services.vton_providers._download_result_image", return_value=Image.new("RGB", (800, 1200), "beige")),
+    ):
+        _, meta = render_vton(
+            person_p,
+            garment_p,
+            "upper_body",
+            {"productName": "Áo ren peplum trắng", "referencePath": ref_p},
+            settings,
+        )
+
+    assert meta["usedReferenceImage"] is True
+    _, sync_files, sync_data = captured[1]
+    assert sync_files == ["product", "product_ref"]
+    body = json.loads(sync_data["data"])
+    assert body["products"][0]["images"] == [
+        {"source": {"fileKey": "product"}},
+        {"source": {"fileKey": "product_ref"}},
+    ]
+    assert "Image 2 is a cropped on-model reference" in body["products"][0]["description"]
+
+
+def test_crop_reference_with_masks_neutralizes_opposite_garment():
+    """Crop ảnh mẫu --ref quanh áo và trung hòa phần quần/váy mẫu bên dưới để không gây nhiễu Genlook."""
+    from api.services.vision import crop_reference_with_masks
+
+    img = Image.new("RGB", (400, 600), (235, 235, 235))
+    arr = np.asarray(img).copy()
+    arr[100:280, 110:290] = (242, 235, 222)  # Áo trắng kem
+    arr[280:520, 110:290] = (20, 40, 90)     # Quần/váy xanh đậm trên người mẫu ref
+    ref_img = Image.fromarray(arr)
+
+    target_mask = np.zeros((600, 400), dtype=bool)
+    target_mask[100:280, 110:290] = True
+    opposite_mask = np.zeros((600, 400), dtype=bool)
+    opposite_mask[280:520, 110:290] = True
+
+    cropped = crop_reference_with_masks(ref_img, target_mask, opposite_mask, "upper_body")
+    assert cropped is not None
+    # Chiều cao bị cắt gọn quanh áo, không mang theo toàn bộ quần/váy mẫu xuống tới y=520
+    assert cropped.height < 260
+    cropped_arr = np.asarray(cropped)
+    # Không còn pixel màu xanh đậm (20, 40, 90) của quần/váy mẫu lọt trong vùng crop
+    dark_navy_pixels = (cropped_arr[:, :, 0] < 60) & (cropped_arr[:, :, 2] > 60)
+    assert int(dark_navy_pixels.sum()) == 0
+
+
+def test_measure_preserved_region_bleed_catches_recolored_skirt_and_allows_peplum_overlap():
+    """Phát hiện đúng lỗi chân váy xám bị Genlook đổi sang trắng, nhưng không báo giả khi gấu peplum chỉ phủ 25% trên."""
+    from api.services.vision import measure_preserved_region_bleed
+
+    # Ảnh gốc: áo xanh navy (y=80..220) + chân váy xám (y=220..420)
+    base_arr = np.full((500, 320, 3), (230, 225, 220), dtype=np.uint8)
+    base_arr[80:220, 90:230] = (28, 52, 92)
+    base_arr[220:420, 80:240] = (162, 164, 168)
+    person_img = Image.fromarray(base_arr)
+
+    skirt_mask = np.zeros((500, 320), dtype=bool)
+    skirt_mask[220:420, 80:240] = True
+
+    # Case 1: Genlook bị bleed biến chân váy xám thành trắng kem
+    bleed_arr = base_arr.copy()
+    bleed_arr[80:250, 90:230] = (242, 238, 228)
+    bleed_arr[220:420, 80:240] = (244, 242, 236)
+    new_top_mask = np.zeros((500, 320), dtype=bool)
+    new_top_mask[80:250, 90:230] = True
+    bleed_res = measure_preserved_region_bleed(person_img, Image.fromarray(bleed_arr), skirt_mask, new_top_mask, "upper_body")
+    assert bleed_res["bleedDetected"] is True
+    assert bleed_res["reason"] == "preserved_region_color_bleed"
+    assert bleed_res["medianDeltaE"] >= 18.0
+
+    # Case 2: Genlook hợp nhất áo + váy thành đầm trắng (dress hallucination)
+    dress_mask = np.zeros((500, 320), dtype=bool)
+    dress_mask[80:420, 80:240] = True
+    dress_res = measure_preserved_region_bleed(
+        person_img,
+        Image.fromarray(bleed_arr),
+        skirt_mask,
+        None,
+        "upper_body",
+        result_dress_mask=dress_mask,
+        result_preserved_mask=None,
+    )
+    assert dress_res["bleedDetected"] is True
+    assert dress_res["reason"] == "dress_hallucination"
+
+    # Case 3: Kết quả Genlook TỐT — vạt peplum trắng phủ 25% phía trên chân váy, 75% dưới vẫn giữ nguyên màu xám
+    good_arr = base_arr.copy()
+    good_arr[80:270, 85:235] = (242, 238, 228)
+    good_arr[270:420, 80:240] = (168, 170, 174)  # Sai lệch sáng nhẹ hoàn toàn bình thường
+    good_top_mask = np.zeros((500, 320), dtype=bool)
+    good_top_mask[80:270, 85:235] = True
+    good_res = measure_preserved_region_bleed(person_img, Image.fromarray(good_arr), skirt_mask, good_top_mask, "upper_body")
+    assert good_res["bleedDetected"] is False
+    assert good_res["reason"] == "ok"
+
+
+def test_pipeline_genlook_auto_fallbacks_to_fashn_strict_mask_on_bleed(settings, monkeypatch):
+    """End-to-end: Genlook dùng ảnh ref crop -> bleed guard phát hiện đổi màu váy -> tự fallback sang FASHN segmentation_free=False."""
+    settings.ai_mode = "real"
+    settings.vton_provider = "genlook"
+    settings.genlook_api_key = SecretStr("gk_live_test")
+    settings.fal_key = SecretStr("fal_fallback_test")
+    pipeline = Pipeline(settings)
+
+    person_asset = pipeline.assets.upload(_png_bytes((300, 500), (160, 162, 166)), "person")
+    garment_asset = pipeline.assets.upload(_png_bytes((256, 384), (242, 236, 226)), "garment")
+    ref_asset = pipeline.assets.upload(_png_bytes((300, 500), (240, 234, 224)), "reference")
+
+    monkeypatch.setattr(
+        pipeline.vision,
+        "validate_person",
+        lambda img: {"accepted": True, "personFrame": "full_body", "simulated": False, "warnings": []},
+    )
+    monkeypatch.setattr(
+        pipeline.vision,
+        "crop_reference_for_category",
+        lambda img, cat, subtype=None: Image.new("RGB", (200, 240), (240, 234, 224)),
+    )
+    monkeypatch.setattr(
+        pipeline.vision,
+        "check_preserved_region_bleed",
+        lambda person, out, cat, delta_e_threshold=18.0: {
+            "bleedDetected": True,
+            "reason": "preserved_region_color_bleed",
+            "medianDeltaE": 26.4,
+            "changedRatio": 0.91,
+            "evalPixels": 18000,
+        },
+    )
+
+    genlook_calls = []
+
+    def fake_render_vton(person_p, garment_p, category, metadata, cfg, progress_cb=None):
+        genlook_calls.append(dict(metadata))
+        return Image.new("RGB", (600, 900), (245, 243, 238)), {
+            "provider": "genlook",
+            "category": category,
+            "usedReferenceImage": bool(metadata.get("referencePath")),
+        }
+
+    fake_fal = _FakeFalClient()
+    monkeypatch.setitem(sys.modules, "fal_client", fake_fal)
+    monkeypatch.setattr("api.services.pipeline.render_vton", fake_render_vton)
+
+    payload = {
+        "sessionId": "TD_BLEED_FALLBACK_01",
+        "productId": "SP010",
+        "variantId": "BT010",
+        "personAssetId": person_asset["assetId"],
+        "garmentAssetId": garment_asset["assetId"],
+        "referenceAssetId": ref_asset["assetId"],
+        "vtonCategory": "upper_body",
+        "garmentSubtype": "short_sleeved_shirt",
+        "garmentLength": "UNKNOWN",
+        "catalogFit": "OM_SAT",
+        "catalogLength": "AO_TIEU_CHUAN",
+        "catalogWaist": "KHONG_AP_DUNG",
+        "productName": "Áo kiểu ren peplum trắng",
+        "seed": 42,
+    }
+    job = pipeline.store.submit(
+        "TRY_ON",
+        "TD_BLEED_FALLBACK_01",
+        payload,
+        [person_asset["assetId"], garment_asset["assetId"], ref_asset["assetId"]],
+        "real",
+        20,
+    )
+
+    with patch("api.services.vton_providers._download_result_image", return_value=Image.new("RGB", (864, 1296), (170, 172, 175))):
+        result = pipeline.run(job)
+
+    assert len(genlook_calls) == 1
+    assert genlook_calls[0].get("referencePath") is not None
+    assert genlook_calls[0].get("catalogWaist") == "KHONG_AP_DUNG"
+    # Fallback sang FASHN với segmentation_free=False để khóa cứng vùng áo!
+    assert len(fake_fal.calls) == 1
+    _, fashn_args = fake_fal.calls[0]
+    assert fashn_args["category"] == "tops"
+    assert fashn_args["segmentation_free"] is False
+    assert result["provider"]["provider"] == "fashn_v16"
+    assert result["provider"]["fallbackFrom"] == "genlook"
+    assert result["provider"]["bleedGuard"]["fallbackApplied"] is True
+    assert result["provider"]["segmentationFree"] is False
+    assert result["referenceReviewed"] is True
+
+    # Nếu chưa cấu hình FAL_KEY thì vẫn giữ kết quả Genlook êm ái, không làm hỏng phiên VTON
+    settings.fal_key = None
+    job2 = pipeline.store.submit(
+        "TRY_ON",
+        "TD_BLEED_NO_FAL_02",
+        {**payload, "sessionId": "TD_BLEED_NO_FAL_02"},
+        [person_asset["assetId"], garment_asset["assetId"], ref_asset["assetId"]],
+        "real",
+        20,
+    )
+    result2 = pipeline.run(job2)
+    assert result2["provider"]["provider"] == "genlook"
+    assert result2["provider"]["bleedGuard"]["fallbackApplied"] is False
+    assert result2["provider"]["bleedGuard"]["fallbackSkippedReason"] == "fal_key_missing"
+
+
+def test_vlm_analyze_garment_uses_reference_image_when_provided(settings, monkeypatch):
+    """Qwen3-VL nhận kèm ảnh mẫu tham chiếu (--ref) khi phân tích sản phẩm và trả thêm vtonWearNote."""
+    import types
+
+    from api.services.vlm import VLMService
+
+    vlm = VLMService(settings)
+    seen_images = []
+
+    class _FakeTensor:
+        shape = (1, 4)
+
+        def to(self, device):
+            return self
+
+    class _FakeProcessor:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return "prompt"
+
+        def __call__(self, text, images, padding=True, return_tensors="pt"):
+            seen_images.extend(images)
+            return {"input_ids": _FakeTensor()}
+
+        def decode(self, tokens, skip_special_tokens=True):
+            return (
+                '{"garmentLength":"SHORT","collar":"shirt collar","fabric":"eyelet lace",'
+                '"hasProminentText":false,"caption":"cream floral eyelet lace",'
+                '"vtonWearNote":"Short-sleeved peplum top ending at upper hip worn over a separate bottom."}'
+            )
+
+    class _FakeModel:
+        def parameters(self):
+            yield types.SimpleNamespace(device="cpu")
+
+        def generate(self, **kwargs):
+            return [[0, 1, 2, 3, 4, 5]]
+
+    class _Ctx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(inference_mode=lambda: _Ctx()))
+    vlm.model = _FakeModel()
+    vlm.processor = _FakeProcessor()
+
+    attrs = vlm.analyze_garment(
+        Image.new("RGB", (600, 800), "ivory"),
+        reference_image=Image.new("RGB", (600, 800), "white"),
+    )
+    assert len(seen_images) == 2
+    assert attrs["garmentLength"] == "SHORT"
+    assert "peplum top" in attrs["vtonWearNote"]
+
 
 
 

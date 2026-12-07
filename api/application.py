@@ -184,6 +184,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "fashnGarmentPhotoType": settings.fashn_garment_photo_type,
             "genlookCrop": settings.genlook_crop,
             "genlookResolution": settings.genlook_resolution,
+            "genlookUseReferenceImage": settings.genlook_use_reference_image,
+            "genlookBleedGuardEnabled": settings.genlook_bleed_guard_enabled,
+            "genlookBleedDeltaE": settings.genlook_bleed_delta_e,
+            "fashnFallbackReady": settings.has_fal_key(),
         }
 
     @router.get("/capabilities", tags=["System"])
