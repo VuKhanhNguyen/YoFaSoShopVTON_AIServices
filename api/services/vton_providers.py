@@ -10,8 +10,10 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
@@ -285,8 +287,129 @@ def render_fashn_v16(
     }
 
 
+_OUTERWEAR_SUBTYPES = {
+    "short_sleeved_outwear",
+    "long_sleeved_outwear",
+    "short_sleeve_outwear",
+    "long_sleeve_outwear",
+    "short_sleeve_outerwear",
+    "long_sleeve_outerwear",
+}
+_FAUX_LAYER_RE = re.compile(r"\b(gia\s+vest|gia\s+khoac|gia\s+gile|phoi\s+so\s+mi|2\s+trong\s+1|2-in-1)\b")
+_GILE_RE = re.compile(r"\b(gile|ghile|ghi\s*le|gilet|waistcoat)\b")
+_CARDIGAN_RE = re.compile(r"\bcardigan\b")
+_BLAZER_RE = re.compile(r"\b(blazer|vest)\b")
+_SLEEVELESS_RE = re.compile(r"\b(khong\s+tay|sat\s+nach|sleeveless)\b")
+_JACKET_RE = re.compile(r"\b(ao\s+khoac|khoac\s+ngoai|jacket|coat|trench|mang\s+to|bomber|parka|windbreaker)\b")
+
+_CATALOG_EN_MAP = {
+    "OM_SAT": "slim fitted",
+    "SUONG_VUA": "regular fit",
+    "RONG_OVERSIZE": "relaxed oversized",
+    "AO_CROPTOP": "cropped length",
+    "AO_TIEU_CHUAN": "standard length",
+    "AO_DANG_DAI": "longline",
+    "NGAN_TREN_GOI": "above-knee length",
+    "LUNG_NGANG_GOI": "knee length",
+    "MIDI_QUA_GOI": "midi length",
+    "DAI_CHAM_GOT": "full length",
+    "VAI_TRON": "solid plain",
+    "HOA_TIET_NHO": "small pattern",
+    "HOA_TIET_LON": "large pattern",
+    "KE_SOC": "striped",
+    "KE_CARO": "plaid/checkered",
+    "IN_HINH": "printed",
+    "short_sleeved_shirt": "short-sleeved top",
+    "long_sleeved_shirt": "long-sleeved top",
+    "short_sleeved_outwear": "short-sleeved outerwear",
+    "long_sleeved_outwear": "long-sleeved outerwear",
+    "vest": "sleeveless top",
+    "sling": "camisole top",
+    "shorts": "shorts",
+    "trousers": "trousers",
+    "skirt": "skirt",
+    "short_sleeved_dress": "short-sleeved dress",
+    "long_sleeved_dress": "long-sleeved dress",
+    "vest_dress": "sleeveless dress",
+    "sling_dress": "slip dress",
+}
+
+_OUTERWEAR_GENLOOK_GUIDANCE = {
+    "gile": (
+        "Sleeveless outerwear vest/gile worn layered OVER the person's existing inner top. "
+        "Strictly preserve the exact neckline shape (round neck, V-neck, or lapel) and front closure state "
+        "shown in the product image; do not invent a V-neck if photographed round-necked or closed. "
+        "Keep the person's existing inner shirt and sleeves naturally visible through the armholes, "
+        "along any natural neckline/collar opening, and at the hem; do not remove the inner top or "
+        "turn the garment's inner back lining into an inner shirt"
+    ),
+    "blazer": (
+        "Tailored outerwear blazer/suit jacket worn layered OVER the person's existing inner top. "
+        "Strictly preserve the exact lapel, neckline opening, and button fastening shown in the product image; "
+        "do not force or alter the neckline opening beyond the photo. "
+        "Keep the person's existing inner shirt naturally visible only through the garment's actual "
+        "front/neckline opening, cuffs, and hem; do not erase the inner top or mistake the blazer's "
+        "inner back lining for an inner shirt"
+    ),
+    "cardigan": (
+        "Outerwear knit cardigan worn layered OVER the person's existing inner top. "
+        "Strictly preserve the exact neckline shape (V-neck, round neck, or collared) and button/front closure "
+        "exactly as photographed; do not turn a closed or round neckline into a V-neck. "
+        "Where the neckline or front placket naturally opens in the product photo, show the person's "
+        "existing inner top underneath rather than bare skin or the cardigan's inner back panel"
+    ),
+    "jacket": (
+        "Outerwear jacket/coat worn layered OVER the person's existing inner top. "
+        "Strictly preserve the exact collar, neckline opening, and front closure state shown in the product image. "
+        "Keep the person's existing inner top naturally visible only where the garment's actual openings, "
+        "cuffs, or hem leave it exposed; do not erase the inner layer"
+    ),
+}
+
+
+def _fold_ascii(text: object) -> str:
+    """Chuyển tiếng Việt có dấu về chữ thường không dấu để nhận diện từ khóa outerwear ổn định."""
+    if not text:
+        return ""
+    raw = str(text).strip().replace("đ", "d").replace("Đ", "d")
+    normalized = unicodedata.normalize("NFD", raw)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn").lower()
+
+
+def _translate_catalog_token(value: object) -> str:
+    """Chuyển mã enum nội bộ tiếng Việt sang mô tả thời trang tiếng Anh sạch cho Genlook."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return _CATALOG_EN_MAP.get(text) or _CATALOG_EN_MAP.get(text.upper()) or _CATALOG_EN_MAP.get(text.lower()) or text
+
+
+def classify_outerwear_kind(vton_category: str, metadata: dict) -> str | None:
+    """Phân loại áo khoác ngoài (gile/blazer/cardigan/jacket) để giữ lớp áo trong mà không nhận nhầm áo thun không tay hay áo giả vest."""
+    if vton_category != "upper_body":
+        return None
+    folded_name = _fold_ascii(metadata.get("productName"))
+    subtype = str(metadata.get("garmentSubtype") or "").strip().lower()
+    if _FAUX_LAYER_RE.search(folded_name):
+        return None
+    if _GILE_RE.search(folded_name):
+        return "gile"
+    if _CARDIGAN_RE.search(folded_name):
+        return "cardigan"
+    if _BLAZER_RE.search(folded_name):
+        if subtype == "vest" or _SLEEVELESS_RE.search(folded_name):
+            return "gile"
+        return "blazer"
+    if _JACKET_RE.search(folded_name):
+        return "jacket"
+    if subtype in _OUTERWEAR_SUBTYPES:
+        return "jacket"
+    return None
+
+
 def _build_kling_prompt(vton_category: str, metadata: dict) -> str:
     """Ghép prompt chuẩn cho Kling Multi-Reference (khi đổi VTON_PROVIDER=kling_o1)."""
+    outerwear_kind = classify_outerwear_kind(vton_category, metadata)
     region = {
         "upper_body": "upper-body garment",
         "lower_body": "lower-body garment",
@@ -298,7 +421,16 @@ def _build_kling_prompt(vton_category: str, metadata: dict) -> str:
         metadata.get("material"),
     ]
     detail_str = ", ".join(str(x).strip() for x in details if x and str(x).strip())
-    garment_desc = f"the {region} ({detail_str})" if detail_str else f"the {region}"
+    garment_desc = f"the {outerwear_kind or region} ({detail_str})" if detail_str else f"the {outerwear_kind or region}"
+    if outerwear_kind:
+        return (
+            f"Keep the exact person, face, hair, pose, body shape, hands, and background from @Image1. "
+            f"Layer {garment_desc} from @Image2 OVER the person's existing inner top, strictly preserving "
+            f"the exact neckline shape, lapel/collar, and button or closure state shown in @Image2 "
+            f"(do not invent a V-neck if photographed closed or round-necked). Keep the person's own inner top "
+            f"naturally visible through any actual openings, armholes, cuffs, or hem rather than erasing it. "
+            f"Preserve exact color, fabric texture, pattern, and natural drape with photorealistic lighting."
+        )
     return (
         f"Keep the exact person, face, hair, pose, body shape, hands, and background from @Image1. "
         f"Replace only the clothing with {garment_desc} from @Image2, preserving exact color, "
@@ -390,25 +522,39 @@ def _prepare_genlook_upload(path: Path, filename_stem: str) -> tuple[str, bytes,
 
 
 def _build_genlook_product(vton_category: str, metadata: dict) -> tuple[str, str]:
-    """Tạo title & description giàu ngữ nghĩa từ metadata catalog (giúp Genlook lên phom chuẩn)."""
+    """Tạo title & description giàu ngữ nghĩa từ metadata catalog (hỗ trợ layering cho outerwear đúng theo cổ/nút trên ảnh)."""
+    outerwear_kind = classify_outerwear_kind(vton_category, metadata)
     region_label = {
         "upper_body": "Upper-body top",
         "lower_body": "Lower-body trousers or skirt",
         "dress": "Full-body dress / one-piece outfit",
     }.get(vton_category, "Garment")
     title = str(metadata.get("productName") or "").strip() or region_label
-    parts = [region_label]
-    for label, key in (
-        ("Subtype", "garmentSubtype"),
-        ("Color", "colorName"),
-        ("Material", "material"),
-        ("Pattern", "pattern"),
-        ("Fit", "catalogFit"),
-        ("Length", "catalogLength"),
-    ):
-        val = metadata.get(key)
-        if val and str(val).strip():
-            parts.append(f"{label}: {str(val).strip()}")
+
+    if outerwear_kind:
+        parts = [_OUTERWEAR_GENLOOK_GUIDANCE[outerwear_kind]]
+        fields = (
+            ("Color", "colorName"),
+            ("Material", "material"),
+            ("Pattern", "pattern"),
+            ("Fit", "catalogFit"),
+            ("Length", "catalogLength"),
+        )
+    else:
+        parts = [region_label]
+        fields = (
+            ("Subtype", "garmentSubtype"),
+            ("Color", "colorName"),
+            ("Material", "material"),
+            ("Pattern", "pattern"),
+            ("Fit", "catalogFit"),
+            ("Length", "catalogLength"),
+        )
+
+    for label, key in fields:
+        val = _translate_catalog_token(metadata.get(key))
+        if val:
+            parts.append(f"{label}: {val}")
     return title, ". ".join(parts) + "."
 
 
@@ -512,6 +658,7 @@ def render_genlook(
     headers = {"x-api-key": api_key}
     person_file = _prepare_genlook_upload(person_path, "person")
     garment_file = _prepare_genlook_upload(garment_path, "product")
+    outerwear_kind = classify_outerwear_kind(vton_category, metadata)
     title, description = _build_genlook_product(vton_category, metadata)
     timeout_s = float(settings.genlook_timeout_seconds)
 
@@ -611,14 +758,18 @@ def render_genlook(
         max_bytes=settings.max_upload_bytes,
         timeout=float(settings.vton_download_timeout_seconds),
     )
-    return image, {
+    provider_meta = {
         "provider": "genlook",
         "endpoint": f"{base}/try-on/sync",
         "generationId": data.get("generationId"),
         "category": vton_category,
+        "layerMode": "outerwear" if outerwear_kind else "replace",
         "crop": settings.genlook_crop,
         "resolution": settings.genlook_resolution,
     }
+    if outerwear_kind:
+        provider_meta["outerwearKind"] = outerwear_kind
+    return image, provider_meta
 
 
 PROVIDERS = {
