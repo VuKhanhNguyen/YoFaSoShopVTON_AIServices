@@ -62,6 +62,9 @@ GENLOOK_CROP=${GENLOOK_CROP:-false}
 GENLOOK_RESOLUTION=${GENLOOK_RESOLUTION:-default}
 GENLOOK_WATERMARK=${GENLOOK_WATERMARK:-false}
 GENLOOK_AI_LABEL=${GENLOOK_AI_LABEL:-false}
+GENLOOK_USE_REFERENCE_IMAGE=${GENLOOK_USE_REFERENCE_IMAGE:-true}
+GENLOOK_BLEED_GUARD_ENABLED=${GENLOOK_BLEED_GUARD_ENABLED:-true}
+GENLOOK_BLEED_DELTA_E=${GENLOOK_BLEED_DELTA_E:-16.0}
 HF_TOKEN=${HF_TOKEN:-}
 VISION_DEVICE=${VISION_DEVICE:-cuda}
 ENABLE_SAM2=${ENABLE_SAM2:-true}
@@ -91,6 +94,8 @@ LISTEN_HOST="${AI_LISTEN_HOST:-127.0.0.1}"
 LISTEN_PORT="${AI_LISTEN_PORT:-8000}"
 
 tmux kill-session -t yofaso 2>/dev/null || true
+pkill -TERM -f "workers\.runner" 2>/dev/null || true
+sleep 1
 tmux new-session -d -s yofaso -n api \
   "cd $APP_DIR && $PYTHON_BIN -m uvicorn api.main:app --host $LISTEN_HOST --port $LISTEN_PORT --workers 1 2>&1 | tee -a /workspace/ai-api.log"
 tmux new-window -t yofaso -n worker \

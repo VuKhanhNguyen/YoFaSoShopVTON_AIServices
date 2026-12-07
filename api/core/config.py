@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     genlook_ai_label: bool = False
     genlook_keep_for_days: int = 1
     genlook_timeout_seconds: int = 120
+    genlook_use_reference_image: bool = True
+    genlook_bleed_guard_enabled: bool = True
+    genlook_bleed_delta_e: float = 16.0
     vton_download_timeout_seconds: int = 60
     embedded_worker: bool = False
     worker_poll_seconds: float = 0.25
@@ -129,6 +132,8 @@ class Settings(BaseSettings):
                 raise ValueError(f"{field} phải lớn hơn 0")
         if self.worker_poll_seconds <= 0:
             raise ValueError("worker_poll_seconds phải lớn hơn 0")
+        if self.genlook_bleed_delta_e <= 0:
+            raise ValueError("genlook_bleed_delta_e phải lớn hơn 0")
         if self.genlook_keep_for_days not in (1, 3, 7):
             raise ValueError("genlook_keep_for_days phải là 1, 3 hoặc 7")
         for field in ("runtime_dir", "deepfashion_weights", "pose_weights", "hf_home", "sam2_weights", "vlm_model_dir"):

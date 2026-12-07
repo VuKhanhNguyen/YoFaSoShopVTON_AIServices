@@ -235,6 +235,11 @@ def render_fashn_v16(
             elif in_progress is not None and isinstance(update, in_progress):
                 report(44, "VTON_RENDER", "FASHN v1.6 đang ướm trang phục lên cơ thể...")
 
+        segmentation_free = (
+            bool(metadata["segmentation_free"])
+            if "segmentation_free" in metadata and metadata["segmentation_free"] is not None
+            else settings.fashn_segmentation_free
+        )
         arguments = {
             "model_image": model_url,
             "garment_image": garment_url,
@@ -243,7 +248,7 @@ def render_fashn_v16(
             "garment_photo_type": photo_type,
             "moderation_level": settings.fashn_moderation_level,
             "num_samples": settings.fashn_num_samples,
-            "segmentation_free": settings.fashn_segmentation_free,
+            "segmentation_free": segmentation_free,
             "output_format": "png",
             "enable_safety_checker": True,
             "seed": int(metadata.get("seed", 42)),
@@ -282,7 +287,7 @@ def render_fashn_v16(
         "category": category,
         "mode": settings.fashn_mode,
         "garmentPhotoType": photo_type,
-        "segmentationFree": settings.fashn_segmentation_free,
+        "segmentationFree": segmentation_free,
         "numSamples": settings.fashn_num_samples,
     }
 
@@ -301,11 +306,18 @@ _CARDIGAN_RE = re.compile(r"\bcardigan\b")
 _BLAZER_RE = re.compile(r"\b(blazer|vest)\b")
 _SLEEVELESS_RE = re.compile(r"\b(khong\s+tay|sat\s+nach|sleeveless)\b")
 _JACKET_RE = re.compile(r"\b(ao\s+khoac|khoac\s+ngoai|jacket|coat|trench|mang\s+to|bomber|parka|windbreaker)\b")
+_FLARED_TOP_RE = re.compile(
+    r"\b(peplum|xoe|duoi\s+ca|babydoll|beo|tang|xep\s+ly|xep\s+nep|op\s+eo|nhun\s+eo|chiet\s+eo|ren|lace|flared|ruffle)\b"
+)
 
 _CATALOG_EN_MAP = {
     "OM_SAT": "slim fitted",
     "SUONG_VUA": "regular fit",
     "RONG_OVERSIZE": "relaxed oversized",
+    "CAP_CAO": "high-waisted",
+    "CAP_VUA": "mid-rise",
+    "CAP_TRE": "low-rise",
+    "KHONG_AP_DUNG": "",
     "AO_CROPTOP": "cropped length",
     "AO_TIEU_CHUAN": "standard length",
     "AO_DANG_DAI": "longline",
@@ -381,7 +393,10 @@ def _translate_catalog_token(value: object) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    return _CATALOG_EN_MAP.get(text) or _CATALOG_EN_MAP.get(text.upper()) or _CATALOG_EN_MAP.get(text.lower()) or text
+    for candidate in (text, text.upper(), text.lower()):
+        if candidate in _CATALOG_EN_MAP:
+            return _CATALOG_EN_MAP[candidate]
+    return text
 
 
 def classify_outerwear_kind(vton_category: str, metadata: dict) -> str | None:
@@ -521,8 +536,13 @@ def _prepare_genlook_upload(path: Path, filename_stem: str) -> tuple[str, bytes,
         return f"{filename_stem}.jpg", buf.getvalue(), "image/jpeg"
 
 
-def _build_genlook_product(vton_category: str, metadata: dict) -> tuple[str, str]:
-    """Tạo title & description giàu ngữ nghĩa từ metadata catalog (hỗ trợ layering cho outerwear đúng theo cổ/nút trên ảnh)."""
+def _build_genlook_product(
+    vton_category: str,
+    metadata: dict,
+    *,
+    has_reference_image: bool = False,
+) -> tuple[str, str]:
+    """Tạo title & description giàu ngữ nghĩa từ metadata catalog, khóa vùng giữ nguyên trang phục gốc."""
     outerwear_kind = classify_outerwear_kind(vton_category, metadata)
     region_label = {
         "upper_body": "Upper-body top",
@@ -530,9 +550,17 @@ def _build_genlook_product(vton_category: str, metadata: dict) -> tuple[str, str
         "dress": "Full-body dress / one-piece outfit",
     }.get(vton_category, "Garment")
     title = str(metadata.get("productName") or "").strip() or region_label
+    folded_hint = f"{_fold_ascii(metadata.get('productName'))} {_fold_ascii(metadata.get('material'))}".strip()
+    catalog_length = str(metadata.get("catalogLength") or "").strip().upper()
 
     if outerwear_kind:
-        parts = [_OUTERWEAR_GENLOOK_GUIDANCE[outerwear_kind]]
+        parts = [
+            _OUTERWEAR_GENLOOK_GUIDANCE[outerwear_kind],
+            (
+                "Strictly preserve the person's existing lower-body garment (skirt, trousers, or shorts) "
+                "completely unchanged in its exact original color, fabric, pleats, and length"
+            ),
+        ]
         fields = (
             ("Color", "colorName"),
             ("Material", "material"),
@@ -540,10 +568,62 @@ def _build_genlook_product(vton_category: str, metadata: dict) -> tuple[str, str
             ("Fit", "catalogFit"),
             ("Length", "catalogLength"),
         )
-    else:
-        parts = [region_label]
+    elif vton_category == "upper_body":
+        parts = [
+            region_label,
+            (
+                "Top ONLY (NOT a dress, NOT a full outfit). Replace ONLY the person's existing upper-body top. "
+                "Strictly preserve the person's existing lower-body garment (skirt, trousers, or shorts) "
+                "completely unchanged in its exact original color, fabric, pleats, pattern, and length"
+            ),
+        ]
+        if _FLARED_TOP_RE.search(folded_hint) or catalog_length == "AO_DANG_DAI":
+            parts.append(
+                "This is a separate top whose flared/peplum or longer hem ends naturally around hip level "
+                "over the person's existing bottom; do NOT merge the hem into a dress and do NOT recolor or "
+                "whiten the person's existing skirt or trousers"
+            )
+        elif catalog_length == "AO_CROPTOP":
+            parts.append(
+                "Cropped top ending at or above the natural waist; keep the person's existing bottom and waistband intact"
+            )
         fields = (
             ("Subtype", "garmentSubtype"),
+            ("Color", "colorName"),
+            ("Material", "material"),
+            ("Pattern", "pattern"),
+            ("Fit", "catalogFit"),
+            ("Length", "catalogLength"),
+        )
+    elif vton_category == "lower_body":
+        parts = [
+            region_label,
+            (
+                "Bottom ONLY (NOT a dress, NOT a full outfit). Replace ONLY the person's existing lower-body garment. "
+                "Strictly preserve the person's existing upper-body shirt/top completely unchanged in its exact "
+                "original color, neckline, sleeves, and fabric"
+            ),
+        ]
+        fields = (
+            ("Subtype", "garmentSubtype"),
+            ("Waist", "catalogWaist"),
+            ("Color", "colorName"),
+            ("Material", "material"),
+            ("Pattern", "pattern"),
+            ("Fit", "catalogFit"),
+            ("Length", "catalogLength"),
+        )
+    else:
+        parts = [
+            region_label,
+            (
+                "Single one-piece dress/outfit replacing the existing outfit while matching the exact neckline, "
+                "sleeves, waistline, silhouette, length, and color photographed"
+            ),
+        ]
+        fields = (
+            ("Subtype", "garmentSubtype"),
+            ("Waist", "catalogWaist"),
             ("Color", "colorName"),
             ("Material", "material"),
             ("Pattern", "pattern"),
@@ -555,6 +635,12 @@ def _build_genlook_product(vton_category: str, metadata: dict) -> tuple[str, str
         val = _translate_catalog_token(metadata.get(key))
         if val:
             parts.append(f"{label}: {val}")
+
+    if has_reference_image:
+        parts.append(
+            "Image 1 is the clean isolated garment cutout for exact color, lace/fabric texture, and details; "
+            "Image 2 is a cropped on-model reference showing only how this garment drapes and where its hem ends on the body"
+        )
     return title, ". ".join(parts) + "."
 
 
@@ -658,8 +744,16 @@ def render_genlook(
     headers = {"x-api-key": api_key}
     person_file = _prepare_genlook_upload(person_path, "person")
     garment_file = _prepare_genlook_upload(garment_path, "product")
+    raw_ref_path = metadata.get("referencePath")
+    ref_path = Path(raw_ref_path) if raw_ref_path else None
+    has_ref = bool(ref_path and ref_path.is_file())
+    product_images = [{"source": {"fileKey": "product"}}]
+    upload_files = {"product": garment_file}
+    if has_ref and ref_path is not None:
+        product_images.append({"source": {"fileKey": "product_ref"}})
+        upload_files["product_ref"] = _prepare_genlook_upload(ref_path, "product_ref")
     outerwear_kind = classify_outerwear_kind(vton_category, metadata)
-    title, description = _build_genlook_product(vton_category, metadata)
+    title, description = _build_genlook_product(vton_category, metadata, has_reference_image=has_ref)
     timeout_s = float(settings.genlook_timeout_seconds)
 
     try:
@@ -687,7 +781,7 @@ def render_genlook(
                     {
                         "title": title,
                         "description": description,
-                        "images": [{"source": {"fileKey": "product"}}],
+                        "images": product_images,
                     }
                 ],
                 "person": {
@@ -714,7 +808,7 @@ def render_genlook(
                     f"{base}/try-on/sync",
                     headers=tryon_headers,
                     data={"data": json.dumps(request_body, ensure_ascii=False)},
-                    files={"product": garment_file},
+                    files=upload_files,
                 )
             sync_body = _safe_json(sync_resp)
             if sync_resp.status_code >= 400 or not isinstance(sync_body, dict):
@@ -766,6 +860,7 @@ def render_genlook(
         "layerMode": "outerwear" if outerwear_kind else "replace",
         "crop": settings.genlook_crop,
         "resolution": settings.genlook_resolution,
+        "usedReferenceImage": has_ref,
     }
     if outerwear_kind:
         provider_meta["outerwearKind"] = outerwear_kind

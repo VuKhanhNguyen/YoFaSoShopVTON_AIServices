@@ -11,7 +11,7 @@ from api.core.store import Store
 from api.services.assets import Assets, person_rgb
 from api.services.routing import category_for, route
 from api.services.vision import VISION_LOCK, Vision
-from api.services.vton_providers import render_vton
+from api.services.vton_providers import render_fashn_v16, render_vton
 
 logger = logging.getLogger("yofaso.pipeline")
 
@@ -81,6 +81,7 @@ class Pipeline:
         ids = payload["productAssetIds"]
         images = [self.assets.open(aid, {"garment"}).convert("RGB") for aid in ids]
         simulated = self.settings.ai_mode == "mock"
+        ref_images = []
         if simulated:
             category = payload.get("categoryOverride") or self.settings.mock_category
             masks = [self.mock_mask(image) for image in images]
@@ -104,6 +105,7 @@ class Pipeline:
                 for aid in payload["referenceAssetIds"]:
                     image = self.assets.open(aid, {"reference"}).convert("RGB")
                     self.vision.validate_person(image)
+                    ref_images.append(image)
                     references.append({"original_name": aid, "path": self.assets.path(aid), "pose": p.best_pose(image), "candidates": p.fashion_candidates(image)})
                 p.CATEGORY_OVERRIDE = None
                 label, _, resolution, _ = p.resolve_session_category(products, references)
@@ -143,7 +145,10 @@ class Pipeline:
                     raise ServiceError("CATEGORY_REVIEW_REQUIRED", "Mask đa số cho thấy quần; cần duyệt category trước khi công bố.")
         vlm_attributes = None
         if not simulated and getattr(self.settings, "enable_vlm", True) and images:
-            vlm_attributes = self.vlm.analyze_garment(images[0])
+            vlm_attributes = self.vlm.analyze_garment(
+                images[0],
+                reference_image=ref_images[0] if ref_images else None,
+            )
         variants = []
         for aid, image, mask, label, color, qa in zip(ids, images, masks, labels, colors, quality):
             cutout, asset_mask = self.visual_assets(image, mask, job_id)
@@ -205,6 +210,24 @@ class Pipeline:
             person.convert("RGB").save(person_path, "PNG")
             garment_rgb.save(garment_path, "PNG")
 
+            reference_path = None
+            if self.settings.vton_provider == "genlook" and getattr(self.settings, "genlook_use_reference_image", True):
+                ref_ids = payload.get("referenceAssetIds") or []
+                ref_id = payload.get("referenceAssetId") or (ref_ids[0] if ref_ids else None)
+                if ref_id:
+                    try:
+                        raw_ref = self.assets.open(ref_id, {"reference"})
+                        cropped_ref = self.vision.crop_reference_for_category(
+                            raw_ref,
+                            payload["vtonCategory"],
+                            payload.get("garmentSubtype"),
+                        )
+                        if cropped_ref is not None:
+                            reference_path = work / "reference.png"
+                            cropped_ref.convert("RGB").save(reference_path, "PNG")
+                    except Exception as exc:
+                        logger.warning("Bỏ qua ảnh ref cho Genlook (%s): %s", ref_id, exc)
+
             metadata = {
                 "sessionId": payload.get("sessionId"),
                 "has_cutout": cutout_mask is not None,
@@ -215,7 +238,9 @@ class Pipeline:
                 "colorName": payload.get("colorName"),
                 "catalogFit": payload.get("catalogFit"),
                 "catalogLength": payload.get("catalogLength"),
+                "catalogWaist": payload.get("catalogWaist"),
                 "garmentSubtype": payload.get("garmentSubtype"),
+                **({"referencePath": reference_path} if reference_path is not None else {}),
             }
             output, provider_meta = render_vton(
                 person_path,
@@ -225,6 +250,73 @@ class Pipeline:
                 self.settings,
                 progress_cb=progress_cb,
             )
+
+            if (
+                self.settings.vton_provider == "genlook"
+                and getattr(self.settings, "genlook_bleed_guard_enabled", True)
+                and payload["vtonCategory"] in ("upper_body", "lower_body")
+            ):
+                bleed = self.vision.check_preserved_region_bleed(
+                    person,
+                    output,
+                    payload["vtonCategory"],
+                    delta_e_threshold=float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
+                )
+                provider_meta["bleedGuard"] = bleed
+                logger.info(
+                    "Genlook post-check session=%s category=%s usedRef=%s bleed=%s reason=%s deltaE=%s ratio=%s pixels=%s falReady=%s",
+                    payload.get("sessionId"),
+                    payload["vtonCategory"],
+                    provider_meta.get("usedReferenceImage", False),
+                    bleed.get("bleedDetected"),
+                    bleed.get("reason"),
+                    bleed.get("medianDeltaE"),
+                    bleed.get("changedRatio"),
+                    bleed.get("evalPixels"),
+                    self.settings.has_fal_key(),
+                )
+                if bleed.get("bleedDetected"):
+                    if self.settings.has_fal_key():
+                        logger.warning(
+                            "Genlook bleed detected (session=%s reason=%s deltaE=%s); auto-falling back to FASHN v1.6.",
+                            payload.get("sessionId"),
+                            bleed.get("reason"),
+                            bleed.get("medianDeltaE"),
+                        )
+                        report(
+                            86,
+                            "FALLBACK_VTON",
+                            "Phát hiện vùng trang phục gốc bị đổi màu, đang tự động tối ưu lại bằng FASHN v1.6...",
+                        )
+                        try:
+                            fashn_meta_in = {**metadata, "segmentation_free": False}
+                            output, fallback_meta = render_fashn_v16(
+                                person_path,
+                                garment_path,
+                                payload["vtonCategory"],
+                                fashn_meta_in,
+                                self.settings,
+                                progress_cb=None,
+                            )
+                            provider_meta = {
+                                **fallback_meta,
+                                "fallbackFrom": "genlook",
+                                "fallbackReason": bleed.get("reason"),
+                                "usedReferenceImage": provider_meta.get("usedReferenceImage", False),
+                                "bleedGuard": {**bleed, "fallbackApplied": True},
+                            }
+                        except Exception as exc:
+                            logger.warning("FASHN fallback sau bleed thất bại, giữ kết quả Genlook: %s", exc)
+                            bleed["fallbackApplied"] = False
+                            bleed["fallbackError"] = str(exc)[:120]
+                    else:
+                        logger.warning(
+                            "Genlook bleed detected (session=%s reason=%s) nhưng chưa có FAL_KEY để fallback FASHN.",
+                            payload.get("sessionId"),
+                            bleed.get("reason"),
+                        )
+                        bleed["fallbackApplied"] = False
+                        bleed["fallbackSkippedReason"] = "fal_key_missing"
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -243,7 +335,7 @@ class Pipeline:
                 "outputSize": [output.width, output.height],
             },
             "warnings": decision["warnings"],
-            "referenceReviewed": False,
+            "referenceReviewed": bool(provider_meta.get("usedReferenceImage", False)),
             "scoringOwner": "Spring Boot",
         }
 

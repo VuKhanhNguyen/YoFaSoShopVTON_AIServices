@@ -508,3 +508,286 @@ class Vision:
                 "colors": colors,
                 "simulated": False,
             }
+
+    def crop_reference_for_category(
+        self,
+        ref_image,
+        vton_category: str,
+        garment_subtype: str | None = None,
+    ):
+        """Crop ảnh người mẫu tham chiếu (--ref) gọn quanh vùng sản phẩm để Genlook hiểu phom & gấu mà không nhiễm đồ khác."""
+        rgb = ref_image.convert("RGB")
+        if self.settings.ai_mode == "mock":
+            return rgb
+        try:
+            import numpy as np
+
+            with VISION_LOCK:
+                self.load()
+                p = self.primitives
+                candidates = p.fashion_candidates(rgb)
+                if not candidates:
+                    return None
+                pose = p.best_pose(rgb)
+                if pose is not None:
+                    target = p.choose_model_garment(candidates, pose, garment_subtype or "", vton_category)
+                else:
+                    target = p.choose_primary_garment(
+                        [c for c in candidates if category_for(c["label"]) == vton_category]
+                    )
+                if target is None or float(target.get("confidence", 0.0)) < 0.25:
+                    return None
+                target_mask = p.detection_mask(target, rgb.size, image=rgb, refine_background=False)
+                opposite_category = (
+                    "lower_body"
+                    if vton_category == "upper_body"
+                    else "upper_body"
+                    if vton_category == "lower_body"
+                    else None
+                )
+                opposite_mask = None
+                if opposite_category is not None:
+                    opp_masks = [
+                        p.detection_mask(c, rgb.size, image=rgb, refine_background=False)
+                        for c in candidates
+                        if category_for(c["label"]) == opposite_category
+                    ]
+                    if opp_masks:
+                        opposite_mask = np.logical_or.reduce(opp_masks)
+            return crop_reference_with_masks(rgb, target_mask, opposite_mask, vton_category)
+        except Exception as exc:
+            LOGGER.debug("crop_reference_for_category skipped: %s", exc)
+            return None
+
+    def check_preserved_region_bleed(
+        self,
+        person_image,
+        output_image,
+        vton_category: str,
+        *,
+        delta_e_threshold: float = 16.0,
+    ) -> dict:
+        """Hậu kiểm vùng không thay đổi (chân váy/quần khi thử áo, hoặc áo khi thử quần/váy) để phát hiện Genlook bị bleed màu."""
+        if vton_category not in ("upper_body", "lower_body"):
+            return {"bleedDetected": False, "reason": "category_not_applicable"}
+        if self.settings.ai_mode == "mock":
+            return {"bleedDetected": False, "reason": "mock"}
+        preserved_category = "lower_body" if vton_category == "upper_body" else "upper_body"
+        try:
+            person_rgb = person_image.convert("RGB")
+            output_rgb = output_image.convert("RGB")
+            if output_rgb.size != person_rgb.size:
+                from PIL import Image
+                output_rgb = output_rgb.resize(person_rgb.size, Image.Resampling.LANCZOS)
+
+            with VISION_LOCK:
+                self.load()
+                p = self.primitives
+                person_cands = p.fashion_candidates(person_rgb)
+                orig_preserved = p.choose_primary_garment(
+                    [c for c in person_cands if category_for(c["label"]) == preserved_category]
+                )
+                if orig_preserved is None or float(orig_preserved.get("confidence", 0.0)) < 0.30:
+                    return {"bleedDetected": False, "reason": "no_preserved_region"}
+
+                orig_preserved_mask = p.detection_mask(orig_preserved, person_rgb.size, image=person_rgb, refine_background=False)
+                orig_dress = p.choose_primary_garment(
+                    [c for c in person_cands if category_for(c["label"]) == "dress"]
+                )
+                if orig_dress is not None and float(orig_dress.get("confidence", 0.0)) >= 0.45:
+                    dress_mask = p.detection_mask(orig_dress, person_rgb.size, image=person_rgb, refine_background=False)
+                    overlap = float((dress_mask & orig_preserved_mask).sum()) / max(1.0, float(orig_preserved_mask.sum()))
+                    if overlap >= 0.60 and float(orig_dress["confidence"]) > float(orig_preserved["confidence"]):
+                        return {"bleedDetected": False, "reason": "person_wearing_dress"}
+
+                out_cands = p.fashion_candidates(output_rgb)
+                out_target = p.choose_primary_garment(
+                    [c for c in out_cands if category_for(c["label"]) == vton_category]
+                )
+                out_preserved = p.choose_primary_garment(
+                    [c for c in out_cands if category_for(c["label"]) == preserved_category]
+                )
+                out_dress = p.choose_primary_garment(
+                    [c for c in out_cands if category_for(c["label"]) == "dress"]
+                )
+                result_target_mask = (
+                    p.detection_mask(out_target, person_rgb.size, image=output_rgb, refine_background=False)
+                    if out_target is not None
+                    else None
+                )
+                result_preserved_mask = (
+                    p.detection_mask(out_preserved, person_rgb.size, image=output_rgb, refine_background=False)
+                    if out_preserved is not None
+                    else None
+                )
+                result_dress_mask = (
+                    p.detection_mask(out_dress, person_rgb.size, image=output_rgb, refine_background=False)
+                    if out_dress is not None
+                    else None
+                )
+
+            return measure_preserved_region_bleed(
+                person_rgb,
+                output_rgb,
+                orig_preserved_mask,
+                result_target_mask,
+                vton_category,
+                result_dress_mask=result_dress_mask,
+                result_preserved_mask=result_preserved_mask,
+                delta_e_threshold=delta_e_threshold,
+            )
+        except Exception as exc:
+            LOGGER.warning("check_preserved_region_bleed skipped: %s", exc)
+            return {"bleedDetected": False, "reason": "check_error"}
+
+
+def crop_reference_with_masks(
+    ref_rgb,
+    target_mask,
+    opposite_mask,
+    vton_category: str,
+):
+    """Crop ảnh mẫu quanh target_mask và trung hòa vùng đồ đối ứng (quần/váy hoặc áo khác) để không gây nhiễu Genlook."""
+    import numpy as np
+    from PIL import Image
+
+    t_mask = np.asarray(target_mask, dtype=bool)
+    h, w = t_mask.shape[:2]
+    if t_mask.shape != (ref_rgb.height, ref_rgb.width) or float(t_mask.mean()) < 0.025:
+        return None
+    ys, xs = np.where(t_mask)
+    if len(xs) == 0:
+        return None
+
+    x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    pad_x = max(12, int(round(0.14 * bw)))
+    if vton_category == "upper_body":
+        pad_top = max(12, int(round(0.12 * bh)))
+        pad_bottom = max(8, int(round(0.06 * bh)))
+    elif vton_category == "lower_body":
+        pad_top = max(8, int(round(0.06 * bh)))
+        pad_bottom = max(12, int(round(0.10 * bh)))
+    else:
+        pad_top = max(12, int(round(0.10 * bh)))
+        pad_bottom = max(12, int(round(0.08 * bh)))
+
+    cx1 = max(0, x1 - pad_x)
+    cy1 = max(0, y1 - pad_top)
+    cx2 = min(w, x2 + pad_x)
+    cy2 = min(h, y2 + pad_bottom)
+    if min(cx2 - cx1, cy2 - cy1) < 128:
+        return None
+
+    arr = np.asarray(ref_rgb.convert("RGB")).copy()
+    if opposite_mask is not None:
+        o_mask = np.asarray(opposite_mask, dtype=bool)
+        if o_mask.shape == (h, w) and o_mask.any():
+            erase = o_mask & (~t_mask)
+            arr[erase] = (245, 245, 245)
+    return Image.fromarray(arr[cy1:cy2, cx1:cx2])
+
+
+def measure_preserved_region_bleed(
+    person_rgb,
+    output_rgb,
+    orig_preserved_mask,
+    result_target_mask,
+    vton_category: str,
+    *,
+    result_dress_mask=None,
+    result_preserved_mask=None,
+    delta_e_threshold: float = 16.0,
+) -> dict:
+    """Đo độ lệch màu CIE LAB (Delta E) trên vùng trang phục gốc cần bảo toàn, loại trừ dải giao eo/gấu áo hợp lệ."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if vton_category not in ("upper_body", "lower_body"):
+        return {"bleedDetected": False, "reason": "category_not_applicable"}
+
+    src_img = person_rgb.convert("RGB")
+    out_img = output_rgb.convert("RGB")
+    if out_img.size != src_img.size:
+        out_img = out_img.resize(src_img.size, Image.Resampling.LANCZOS)
+
+    orig_mask = np.asarray(orig_preserved_mask, dtype=bool)
+    h, w = orig_mask.shape[:2]
+    if orig_mask.shape != (src_img.height, src_img.width) or int(orig_mask.sum()) < 250 or float(orig_mask.mean()) < 0.008:
+        return {"bleedDetected": False, "reason": "preserved_region_too_small", "evalPixels": int(orig_mask.sum())}
+
+    src_lab = cv2.cvtColor(np.asarray(src_img), cv2.COLOR_RGB2LAB).astype(np.float32)
+    out_lab = cv2.cvtColor(np.asarray(out_img), cv2.COLOR_RGB2LAB).astype(np.float32)
+    d_l = (out_lab[:, :, 0] - src_lab[:, :, 0]) * (100.0 / 255.0)
+    d_a = out_lab[:, :, 1] - src_lab[:, :, 1]
+    d_b = out_lab[:, :, 2] - src_lab[:, :, 2]
+    delta_e = np.sqrt(d_l * d_l + d_a * d_a + d_b * d_b)
+
+    ys = np.where(orig_mask)[0]
+    y_min, y_max = int(ys.min()), int(ys.max())
+    span = max(1, y_max - y_min + 1)
+
+    safe_zone = orig_mask.copy()
+    if vton_category == "upper_body":
+        # Chừa 30% phía trên của chân váy/quần cho vạt áo peplum hoặc áo bỏ ngoài hợp lệ
+        cutoff = y_min + int(round(0.30 * span))
+        safe_zone[:cutoff, :] = False
+    else:
+        # Chừa 25% phía dưới của áo gốc cho cạp cao quần/váy mới phủ lên hợp lệ
+        cutoff = y_max - int(round(0.25 * span)) + 1
+        safe_zone[cutoff:, :] = False
+
+    if vton_category == "upper_body" and result_dress_mask is not None:
+        d_mask = np.asarray(result_dress_mask, dtype=bool)
+        if d_mask.shape == (h, w):
+            dress_overlap = float((d_mask & orig_mask).sum()) / float(orig_mask.sum())
+            kept_lower = 0.0
+            if result_preserved_mask is not None:
+                rp_mask = np.asarray(result_preserved_mask, dtype=bool)
+                if rp_mask.shape == (h, w):
+                    kept_lower = float((rp_mask & orig_mask).sum()) / float(orig_mask.sum())
+            if dress_overlap >= 0.55 and kept_lower < 0.40 and int(safe_zone.sum()) >= 300:
+                vals = delta_e[safe_zone]
+                median_de = float(np.median(vals))
+                changed_ratio = float((vals >= delta_e_threshold).mean())
+                if median_de >= max(12.0, delta_e_threshold * 0.72):
+                    return {
+                        "bleedDetected": True,
+                        "reason": "dress_hallucination",
+                        "medianDeltaE": round(median_de, 2),
+                        "changedRatio": round(changed_ratio, 3),
+                        "evalPixels": int(safe_zone.sum()),
+                    }
+
+    eval_mask = safe_zone.copy()
+    if result_target_mask is not None:
+        rt_mask = np.asarray(result_target_mask, dtype=bool)
+        if rt_mask.shape == (h, w):
+            # Chỉ loại vùng đè hợp lệ ở nửa giao tiếp (tránh bỏ sót lỗi đè cả toàn bộ chân váy/áo)
+            overlap_band = np.zeros_like(eval_mask)
+            if vton_category == "upper_body":
+                overlap_band[: y_min + int(round(0.50 * span)), :] = True
+            else:
+                overlap_band[y_max - int(round(0.45 * span)) :, :] = True
+            eval_mask &= ~(rt_mask & overlap_band)
+
+    eroded = cv2.erode(eval_mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    if int(eroded.sum()) >= 200:
+        eval_mask = eroded
+
+    eval_pixels = int(eval_mask.sum())
+    if eval_pixels < 200 or eval_pixels / float(h * w) < 0.003:
+        return {"bleedDetected": False, "reason": "eval_region_too_small", "evalPixels": eval_pixels}
+
+    vals = delta_e[eval_mask]
+    median_de = float(np.median(vals))
+    changed_ratio = float((vals >= delta_e_threshold).mean())
+    bleed = bool(median_de >= delta_e_threshold and changed_ratio >= 0.40)
+    return {
+        "bleedDetected": bleed,
+        "reason": "preserved_region_color_bleed" if bleed else "ok",
+        "medianDeltaE": round(median_de, 2),
+        "changedRatio": round(changed_ratio, 3),
+        "evalPixels": eval_pixels,
+    }
