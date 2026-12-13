@@ -115,7 +115,7 @@ def test_routing(client, category, subtype, length, frame, accepted):
     response = client.post(PREFIX + "/routing/preview", json={"vtonCategory": category, "garmentSubtype": subtype, "garmentLength": length, "personFrame": frame})
     assert response.status_code == 200
     assert response.json()["accepted"] is accepted
-    assert response.json()["modelType"] == "fashn_v16"
+    assert response.json()["modelType"] == "genlook"
 
 
 def test_category_mismatch_and_unknown_fields(client, tryon_payload):

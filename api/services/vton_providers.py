@@ -1,4 +1,4 @@
-"""Cloud VTON Provider Adapters (FASHN v1.6, Genlook, Kling Image O1).
+"""Cloud VTON Provider Adapters (Genlook chính, FASHN v1.6 dự phòng).
 
 Mọi provider đều nhận cùng một hợp đồng đầu vào chuẩn hóa và trả về (PIL.Image, metadata),
 nhờ đó đổi model chỉ cần thay VTON_PROVIDER trong .env mà không đụng pipeline hay Backend.
@@ -111,7 +111,7 @@ def _download_result_image(url: str, *, max_bytes: int, timeout: float = 60.0) -
 
 
 def _extract_image_url(result: dict | None) -> str:
-    """Hỗ trợ cả output schema `images: [{url}]` (FASHN/Kling O1) lẫn `image: {url}`."""
+    """Hỗ trợ cả output schema `images: [{url}]` (FASHN) lẫn `image: {url}`."""
     if not isinstance(result, dict):
         raise ServiceError("VTON_GENERATION_REJECTED", "Provider không trả về ảnh kết quả.", 502, retryable=True)
     images = result.get("images")
@@ -172,7 +172,7 @@ def _cloud_render_ticker(
     cap_pct: int = 80,
     interval_seconds: float = 0.8,
 ):
-    """Báo tiến trình tiệm cận theo tốc độ thực của FASHN/Kling; dừng sạch trước khi thoát."""
+    """Báo tiến trình tiệm cận theo tốc độ thực của Genlook/FASHN; dừng sạch trước khi thoát."""
     stop = threading.Event()
     started_at = time.monotonic()
     tau = max(2.0, expected_seconds * 0.52)
@@ -422,101 +422,6 @@ def classify_outerwear_kind(vton_category: str, metadata: dict) -> str | None:
     return None
 
 
-def _build_kling_prompt(vton_category: str, metadata: dict) -> str:
-    """Ghép prompt chuẩn cho Kling Multi-Reference (khi đổi VTON_PROVIDER=kling_o1)."""
-    outerwear_kind = classify_outerwear_kind(vton_category, metadata)
-    region = {
-        "upper_body": "upper-body garment",
-        "lower_body": "lower-body garment",
-        "dress": "full-body dress or outfit",
-    }.get(vton_category, "garment")
-    details = [
-        metadata.get("productName"),
-        metadata.get("colorName"),
-        metadata.get("material"),
-    ]
-    detail_str = ", ".join(str(x).strip() for x in details if x and str(x).strip())
-    garment_desc = f"the {outerwear_kind or region} ({detail_str})" if detail_str else f"the {outerwear_kind or region}"
-    if outerwear_kind:
-        return (
-            f"Keep the exact person, face, hair, pose, body shape, hands, and background from @Image1. "
-            f"Layer {garment_desc} from @Image2 OVER the person's existing inner top, strictly preserving "
-            f"the exact neckline shape, lapel/collar, and button or closure state shown in @Image2 "
-            f"(do not invent a V-neck if photographed closed or round-necked). Keep the person's own inner top "
-            f"naturally visible through any actual openings, armholes, cuffs, or hem rather than erasing it. "
-            f"Preserve exact color, fabric texture, pattern, and natural drape with photorealistic lighting."
-        )
-    return (
-        f"Keep the exact person, face, hair, pose, body shape, hands, and background from @Image1. "
-        f"Replace only the clothing with {garment_desc} from @Image2, preserving exact color, "
-        f"fabric texture, pattern, prints, and natural drape. Photorealistic studio lighting and shadows."
-    )
-
-
-def render_kling_o1(
-    person_path: Path,
-    garment_path: Path,
-    vton_category: str,
-    metadata: dict,
-    settings,
-    progress_cb: Callable[[int, str, str], None] | None = None,
-) -> tuple[Image.Image, dict]:
-    """Adapter dự phòng cho fal-ai/kling-image/o1; kích hoạt bằng VTON_PROVIDER=kling_o1."""
-    fal_client = _load_fal_client(settings)
-
-    progress_lock = threading.Lock()
-    last_pct = 0
-
-    def report(pct: int, stage: str, msg: str) -> None:
-        nonlocal last_pct
-        if not progress_cb:
-            return
-        with progress_lock:
-            if pct < last_pct:
-                return
-            last_pct = pct
-            progress_cb(pct, stage, msg)
-
-    report(28, "UPLOADING", "Đang gửi ảnh lên Kling Image O1...")
-    try:
-        human_url = fal_client.upload_file(str(person_path))
-        garment_url = fal_client.upload_file(str(garment_path))
-        report(40, "VTON_RENDER", "Đang xử lý thử đồ trên Kling Image O1...")
-        with _cloud_render_ticker(
-            report,
-            expected_seconds=18.0,
-            stage="VTON_RENDER",
-            message="Kling Image O1 đang ướm trang phục lên cơ thể...",
-            start_pct=44,
-            cap_pct=80,
-        ):
-            result = fal_client.subscribe(
-                settings.kling_endpoint,
-                arguments={
-                    "prompt": _build_kling_prompt(vton_category, metadata),
-                    "image_urls": [human_url, garment_url],
-                },
-                with_logs=True,
-            )
-    except ServiceError:
-        raise
-    except Exception as exc:
-        raise _translate_fal_error(exc, "kling_o1") from exc
-
-    image_url = _extract_image_url(result)
-    report(84, "DOWNLOADING", "Đang tải ảnh kết quả chất lượng cao...")
-    image = _download_result_image(
-        image_url,
-        max_bytes=settings.max_upload_bytes,
-        timeout=float(settings.vton_download_timeout_seconds),
-    )
-    return image, {
-        "provider": "kling_o1",
-        "endpoint": settings.kling_endpoint,
-        "category": vton_category,
-    }
-
-
 _GENLOOK_MAX_UPLOAD_BYTES = 9_500_000  # Genlook giới hạn 10 MB/ảnh upload
 
 
@@ -638,8 +543,9 @@ def _build_genlook_product(
 
     if has_reference_image:
         parts.append(
-            "Image 1 is the clean isolated garment cutout for exact color, lace/fabric texture, and details; "
-            "Image 2 is a cropped on-model reference showing only how this garment drapes and where its hem ends on the body"
+            "Image 1 is the ONLY source of exact garment color, pattern, and fabric texture; "
+            "Image 2 is a cropped silhouette/drape reference ONLY showing how this garment fits and where its hem ends "
+            "(always strictly follow Image 1's color even if Image 2 is a different colorway)"
         )
     return title, ". ".join(parts) + "."
 
@@ -753,7 +659,35 @@ def render_genlook(
         product_images.append({"source": {"fileKey": "product_ref"}})
         upload_files["product_ref"] = _prepare_genlook_upload(ref_path, "product_ref")
     outerwear_kind = classify_outerwear_kind(vton_category, metadata)
+    raw_inner_path = metadata.get("innerTopPath") if outerwear_kind else None
+    inner_path = Path(raw_inner_path) if raw_inner_path else None
+    has_inner_top = bool(inner_path and inner_path.is_file())
     title, description = _build_genlook_product(vton_category, metadata, has_reference_image=has_ref)
+    outer_product = {
+        "title": title,
+        "description": description,
+        "images": product_images,
+    }
+    products_payload = [outer_product]
+    sync_files = dict(upload_files)
+    used_inner_top = False
+    if has_inner_top and inner_path is not None:
+        inner_color = str(metadata.get("innerTopColor") or "").strip()
+        inner_desc = (
+            "Base-layer inner shirt/top currently worn by the person underneath outerwear. "
+            "Keep this exact inner top on the person underneath the outer layer, preserving its exact color, "
+            "neckline, sleeves, and fabric visible through any lapels, V-neck opening, armholes, cuffs, or hem."
+        )
+        if inner_color:
+            inner_desc = f"{inner_desc} Color: {inner_color}."
+        inner_product = {
+            "title": "Existing inner base layer top",
+            "description": inner_desc,
+            "images": [{"source": {"fileKey": "inner_top"}}],
+        }
+        products_payload = [inner_product, outer_product]
+        sync_files = {"inner_top": _prepare_genlook_upload(inner_path, "inner_top"), **upload_files}
+        used_inner_top = True
     timeout_s = float(settings.genlook_timeout_seconds)
 
     try:
@@ -777,13 +711,7 @@ def render_genlook(
             # Bước 2: Gọi /try-on/sync dạng multipart (gửi bytes cutout qua fileKey, không cần public URL)
             report(42, "VTON_RENDER", "Genlook đang mặc trang phục lên ảnh...")
             request_body = {
-                "products": [
-                    {
-                        "title": title,
-                        "description": description,
-                        "images": product_images,
-                    }
-                ],
+                "products": products_payload,
                 "person": {
                     "image": {"source": {"id": image_id}},
                     "keepHeadCovering": True,
@@ -808,9 +736,30 @@ def render_genlook(
                     f"{base}/try-on/sync",
                     headers=tryon_headers,
                     data={"data": json.dumps(request_body, ensure_ascii=False)},
-                    files=upload_files,
+                    files=sync_files,
                 )
             sync_body = _safe_json(sync_resp)
+            # Nếu Genlook từ chối payload 2-product (400 / VALIDATION_FAILED), tự fallback 1 lần về 1-product
+            if used_inner_top and (
+                sync_resp.status_code == 400
+                or (isinstance(sync_body, dict) and str(sync_body.get("code") or "").upper() == "VALIDATION_FAILED")
+            ):
+                LOGGER.warning(
+                    "Genlook 2-product outerwear layering rejected (status=%s); retrying single-product.",
+                    sync_resp.status_code,
+                )
+                used_inner_top = False
+                request_body["products"] = [outer_product]
+                fallback_headers = dict(headers)
+                if metadata.get("sessionId"):
+                    fallback_headers["Idempotency-Key"] = f"{str(metadata['sessionId'])[:248]}-single"
+                sync_resp = client.post(
+                    f"{base}/try-on/sync",
+                    headers=fallback_headers,
+                    data={"data": json.dumps(request_body, ensure_ascii=False)},
+                    files=upload_files,
+                )
+                sync_body = _safe_json(sync_resp)
             if sync_resp.status_code >= 400 or not isinstance(sync_body, dict):
                 raise _translate_genlook_error(sync_resp.status_code, sync_body)
 
@@ -861,6 +810,7 @@ def render_genlook(
         "crop": settings.genlook_crop,
         "resolution": settings.genlook_resolution,
         "usedReferenceImage": has_ref,
+        "usedInnerTopLayer": used_inner_top,
     }
     if outerwear_kind:
         provider_meta["outerwearKind"] = outerwear_kind
@@ -868,9 +818,8 @@ def render_genlook(
 
 
 PROVIDERS = {
-    "fashn_v16": render_fashn_v16,
-    "kling_o1": render_kling_o1,
     "genlook": render_genlook,
+    "fashn_v16": render_fashn_v16,
 }
 
 

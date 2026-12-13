@@ -40,11 +40,10 @@ class Settings(BaseSettings):
     vision_device: str = "cpu"
     hf_home: Path = ROOT / ".cache/huggingface"
     hf_token: SecretStr | None = None
-    # Cloud VTON Provider (fashn_v16 | genlook | kling_o1 — đổi 1 dòng VTON_PROVIDER trong .env)
-    vton_provider: Literal["fashn_v16", "kling_o1", "genlook"] = "fashn_v16"
+    # Cloud VTON Provider (genlook | fashn_v16 — đổi 1 dòng VTON_PROVIDER trong .env; mặc định genlook)
+    vton_provider: Literal["genlook", "fashn_v16"] = "genlook"
     fal_key: SecretStr | None = None
     fashn_endpoint: str = "fal-ai/fashn/tryon/v1.6"
-    kling_endpoint: str = "fal-ai/kling-image/o1"
     fashn_mode: Literal["performance", "balanced", "quality"] = "quality"
     fashn_garment_photo_type: Literal["auto", "flat-lay", "model"] = "auto"
     fashn_moderation_level: Literal["none", "permissive", "conservative"] = "permissive"
@@ -60,6 +59,7 @@ class Settings(BaseSettings):
     genlook_keep_for_days: int = 1
     genlook_timeout_seconds: int = 120
     genlook_use_reference_image: bool = True
+    genlook_outerwear_layer_enabled: bool = True
     genlook_bleed_guard_enabled: bool = True
     genlook_bleed_delta_e: float = 16.0
     vton_download_timeout_seconds: int = 60

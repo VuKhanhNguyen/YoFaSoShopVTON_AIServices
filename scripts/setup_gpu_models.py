@@ -1,6 +1,6 @@
 """Script thiết lập trọn gói mô hình local trên máy chủ GPU thuê (Vast.ai).
 
-Đã loại bỏ hoàn toàn OOTDiffusion và Qwen3-VL-4B (VTON chạy qua Cloud Provider FASHN v1.6 / Genlook / Kling O1).
+Đã loại bỏ hoàn toàn OOTDiffusion và Qwen3-VL-4B (VTON chạy qua Cloud Provider Genlook / FASHN v1.6).
 Chỉ tải 3 trọng số vision local nhẹ (~474 MB) phục vụ validation & Admin tách nền:
 1. Trọng số SAM 2.1 Large (sam2.1_l.pt ~428 MB)
 2. Trọng số DeepFashion2 (YOLOv8s-seg ~23 MB) & YOLO26-Pose (~23 MB)
@@ -36,7 +36,7 @@ def check_vton_key_status() -> None:
                 k, v = stripped.split("=", 1)
                 env_map[k.strip()] = v.strip().strip('"').strip("'")
 
-    provider = (os.getenv("VTON_PROVIDER") or env_map.get("VTON_PROVIDER") or "fashn_v16").strip()
+    provider = (os.getenv("VTON_PROVIDER") or env_map.get("VTON_PROVIDER") or "genlook").strip()
     if provider == "genlook":
         key_name, key_url = "GENLOOK_API_KEY", "https://platform.genlook.app"
     else:

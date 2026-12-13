@@ -1,4 +1,5 @@
-"""Pipeline thật/giả lập: Admin dùng DeepFashion2+SAM2.1; VTON dùng Cloud Provider (FASHN v1.6)."""
+"""Pipeline thật/giả lập: Admin dùng DeepFashion2+SAM2.1; VTON dùng Cloud Provider (Genlook chính, FASHN v1.6 dự phòng)."""
+import inspect
 import json
 import logging
 import shutil
@@ -10,8 +11,8 @@ from api.core.errors import ServiceError
 from api.core.store import Store
 from api.services.assets import Assets, person_rgb
 from api.services.routing import category_for, route
-from api.services.vision import VISION_LOCK, Vision
-from api.services.vton_providers import render_fashn_v16, render_vton
+from api.services.vision import VISION_LOCK, Vision, restore_preserved_region_pixels
+from api.services.vton_providers import classify_outerwear_kind, render_fashn_v16, render_vton
 
 logger = logging.getLogger("yofaso.pipeline")
 
@@ -183,7 +184,7 @@ class Pipeline:
         return self.real_tryon(person, garment, payload, job_id, decision, progress_cb=progress_cb)
 
     def real_tryon(self, person, garment, payload, job_id, decision, progress_cb=None):
-        """Thử đồ thật qua Cloud VTON Provider (FASHN v1.6 / Genlook / Kling), không qua OOTD."""
+        """Thử đồ thật qua Cloud VTON Provider (Genlook chính / FASHN v1.6 dự phòng), không qua OOTD."""
         def report(pct, stage, msg):
             if progress_cb:
                 progress_cb(pct, stage, msg)
@@ -216,6 +217,25 @@ class Pipeline:
                     except Exception as exc:
                         logger.warning("Bỏ qua ảnh ref cho Genlook (%s): %s", ref_id, exc)
 
+            outerwear_kind = (
+                classify_outerwear_kind(payload["vtonCategory"], payload)
+                if self.settings.vton_provider == "genlook"
+                else None
+            )
+            inner_top_path = None
+            inner_top_color = ""
+            orig_upper_mask = None
+            if outerwear_kind and getattr(self.settings, "genlook_outerwear_layer_enabled", True):
+                try:
+                    inner_info = self.vision.extract_person_inner_top(person)
+                    if inner_info is not None:
+                        inner_top_path = work / "inner_top.png"
+                        inner_info["image"].convert("RGB").save(inner_top_path, "PNG")
+                        inner_top_color = str(inner_info.get("colorName") or "")
+                        orig_upper_mask = inner_info.get("mask")
+                except Exception as exc:
+                    logger.warning("Bỏ qua tách áo trong cho Genlook outerwear (%s): %s", outerwear_kind, exc)
+
             metadata = {
                 "sessionId": payload.get("sessionId"),
                 "has_cutout": cutout_mask is not None,
@@ -229,6 +249,7 @@ class Pipeline:
                 "catalogWaist": payload.get("catalogWaist"),
                 "garmentSubtype": payload.get("garmentSubtype"),
                 **({"referencePath": reference_path} if reference_path is not None else {}),
+                **({"innerTopPath": inner_top_path, "innerTopColor": inner_top_color} if inner_top_path is not None else {}),
             }
             output, provider_meta = render_vton(
                 person_path,
@@ -239,72 +260,144 @@ class Pipeline:
                 progress_cb=progress_cb,
             )
 
+            if self.settings.vton_provider == "genlook" and outerwear_kind:
+                output, chest_guard = self.vision.guard_outerwear_inner_top(
+                    person,
+                    output,
+                    orig_upper_mask=orig_upper_mask,
+                )
+                provider_meta["outerwearGuard"] = chest_guard
+                logger.info(
+                    "Genlook outerwear-guard session=%s kind=%s usedInnerTop=%s bareChest=%s restored=%s reason=%s pixels=%s",
+                    payload.get("sessionId"),
+                    outerwear_kind,
+                    provider_meta.get("usedInnerTopLayer", False),
+                    chest_guard.get("bareChestDetected"),
+                    chest_guard.get("restored", False),
+                    chest_guard.get("reason"),
+                    chest_guard.get("exposedPixels"),
+                )
+
             if (
                 self.settings.vton_provider == "genlook"
                 and getattr(self.settings, "genlook_bleed_guard_enabled", True)
                 and payload["vtonCategory"] in ("upper_body", "lower_body")
             ):
-                bleed = self.vision.check_preserved_region_bleed(
-                    person,
-                    output,
-                    payload["vtonCategory"],
-                    delta_e_threshold=float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
-                )
+                bleed_fn = self.vision.check_preserved_region_bleed
+                supports_masks = "return_masks" in inspect.signature(bleed_fn).parameters
+                bleed_kwargs = {
+                    "delta_e_threshold": float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
+                    **({"return_masks": True} if supports_masks else {}),
+                }
+                bleed_raw = bleed_fn(person, output, payload["vtonCategory"], **bleed_kwargs)
+                if isinstance(bleed_raw, tuple) and len(bleed_raw) == 2:
+                    bleed, bleed_masks = bleed_raw
+                else:
+                    bleed, bleed_masks = bleed_raw, None
                 provider_meta["bleedGuard"] = bleed
+
+                if bleed.get("bleedDetected"):
+                    pixel_restored = False
+                    if (
+                        bleed.get("reason") == "preserved_region_color_bleed"
+                        and bleed_masks
+                        and bleed_masks.get("origPreservedMask") is not None
+                    ):
+                        restored_img, restore_info = restore_preserved_region_pixels(
+                            person,
+                            output,
+                            bleed_masks["origPreservedMask"],
+                            bleed_masks.get("resultTargetMask"),
+                            payload["vtonCategory"],
+                        )
+                        if restore_info.get("restored"):
+                            output = restored_img
+                            pixel_restored = True
+                            bleed["pixelRestoreApplied"] = True
+                            bleed["restoredPixels"] = restore_info.get("restoredPixels")
+                            bleed["fallbackApplied"] = False
+                            logger.info(
+                                "Genlook bleed restored via $0 pixel restoration (session=%s deltaE=%s pixels=%s).",
+                                payload.get("sessionId"),
+                                bleed.get("medianDeltaE"),
+                                restore_info.get("restoredPixels"),
+                            )
+
+                    if not pixel_restored:
+                        if self.settings.has_fal_key():
+                            logger.warning(
+                                "Genlook bleed detected (session=%s reason=%s deltaE=%s); auto-falling back to FASHN v1.6.",
+                                payload.get("sessionId"),
+                                bleed.get("reason"),
+                                bleed.get("medianDeltaE"),
+                            )
+                            report(
+                                86,
+                                "FALLBACK_VTON",
+                                "Phát hiện vùng trang phục gốc bị biến dạng, đang tự động tối ưu lại bằng FASHN v1.6...",
+                            )
+                            try:
+                                fashn_meta_in = {**metadata, "segmentation_free": False}
+                                output, fallback_meta = render_fashn_v16(
+                                    person_path,
+                                    garment_path,
+                                    payload["vtonCategory"],
+                                    fashn_meta_in,
+                                    self.settings,
+                                    progress_cb=None,
+                                )
+                                provider_meta = {
+                                    **fallback_meta,
+                                    "fallbackFrom": "genlook",
+                                    "fallbackReason": bleed.get("reason"),
+                                    "usedReferenceImage": provider_meta.get("usedReferenceImage", False),
+                                    "usedInnerTopLayer": provider_meta.get("usedInnerTopLayer", False),
+                                    "bleedGuard": {**bleed, "fallbackApplied": True},
+                                }
+                            except Exception as exc:
+                                logger.warning("FASHN fallback sau bleed thất bại: %s", exc)
+                                bleed["fallbackApplied"] = False
+                                bleed["fallbackError"] = str(exc)[:120]
+                        else:
+                            logger.warning(
+                                "Genlook bleed detected (session=%s reason=%s) nhưng chưa có FAL_KEY để fallback FASHN.",
+                                payload.get("sessionId"),
+                                bleed.get("reason"),
+                            )
+                            bleed["fallbackApplied"] = False
+                            bleed["fallbackSkippedReason"] = "fal_key_missing"
+
+                        if (
+                            not provider_meta.get("bleedGuard", {}).get("fallbackApplied")
+                            and bleed_masks
+                            and bleed_masks.get("origPreservedMask") is not None
+                        ):
+                            restored_img, restore_info = restore_preserved_region_pixels(
+                                person,
+                                output,
+                                bleed_masks["origPreservedMask"],
+                                bleed_masks.get("resultTargetMask"),
+                                payload["vtonCategory"],
+                            )
+                            if restore_info.get("restored"):
+                                output = restored_img
+                                bleed["pixelRestoreApplied"] = True
+                                bleed["restoredPixels"] = restore_info.get("restoredPixels")
+
                 logger.info(
-                    "Genlook post-check session=%s category=%s usedRef=%s bleed=%s reason=%s deltaE=%s ratio=%s pixels=%s falReady=%s",
+                    "Genlook post-check session=%s category=%s usedRef=%s usedInnerTop=%s bleed=%s reason=%s deltaE=%s ratio=%s pixels=%s pixelRestored=%s falReady=%s",
                     payload.get("sessionId"),
                     payload["vtonCategory"],
                     provider_meta.get("usedReferenceImage", False),
+                    provider_meta.get("usedInnerTopLayer", False),
                     bleed.get("bleedDetected"),
                     bleed.get("reason"),
                     bleed.get("medianDeltaE"),
                     bleed.get("changedRatio"),
                     bleed.get("evalPixels"),
+                    bleed.get("pixelRestoreApplied", False),
                     self.settings.has_fal_key(),
                 )
-                if bleed.get("bleedDetected"):
-                    if self.settings.has_fal_key():
-                        logger.warning(
-                            "Genlook bleed detected (session=%s reason=%s deltaE=%s); auto-falling back to FASHN v1.6.",
-                            payload.get("sessionId"),
-                            bleed.get("reason"),
-                            bleed.get("medianDeltaE"),
-                        )
-                        report(
-                            86,
-                            "FALLBACK_VTON",
-                            "Phát hiện vùng trang phục gốc bị đổi màu, đang tự động tối ưu lại bằng FASHN v1.6...",
-                        )
-                        try:
-                            fashn_meta_in = {**metadata, "segmentation_free": False}
-                            output, fallback_meta = render_fashn_v16(
-                                person_path,
-                                garment_path,
-                                payload["vtonCategory"],
-                                fashn_meta_in,
-                                self.settings,
-                                progress_cb=None,
-                            )
-                            provider_meta = {
-                                **fallback_meta,
-                                "fallbackFrom": "genlook",
-                                "fallbackReason": bleed.get("reason"),
-                                "usedReferenceImage": provider_meta.get("usedReferenceImage", False),
-                                "bleedGuard": {**bleed, "fallbackApplied": True},
-                            }
-                        except Exception as exc:
-                            logger.warning("FASHN fallback sau bleed thất bại, giữ kết quả Genlook: %s", exc)
-                            bleed["fallbackApplied"] = False
-                            bleed["fallbackError"] = str(exc)[:120]
-                    else:
-                        logger.warning(
-                            "Genlook bleed detected (session=%s reason=%s) nhưng chưa có FAL_KEY để fallback FASHN.",
-                            payload.get("sessionId"),
-                            bleed.get("reason"),
-                        )
-                        bleed["fallbackApplied"] = False
-                        bleed["fallbackSkippedReason"] = "fal_key_missing"
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

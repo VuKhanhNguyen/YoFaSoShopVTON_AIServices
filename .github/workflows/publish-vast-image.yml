@@ -7,6 +7,8 @@ on:
       - develop
       - master
     paths:
+      - "api/**"
+      - "workers/**"
       - "Dockerfile.vast"
       - "requirements-api.txt"
       - "requirements-gpu.txt"

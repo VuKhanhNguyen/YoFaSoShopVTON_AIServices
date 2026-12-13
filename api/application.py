@@ -185,6 +185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "genlookCrop": settings.genlook_crop,
             "genlookResolution": settings.genlook_resolution,
             "genlookUseReferenceImage": settings.genlook_use_reference_image,
+            "genlookOuterwearLayerEnabled": settings.genlook_outerwear_layer_enabled,
             "genlookBleedGuardEnabled": settings.genlook_bleed_guard_enabled,
             "genlookBleedDeltaE": settings.genlook_bleed_delta_e,
             "fashnFallbackReady": settings.has_fal_key(),

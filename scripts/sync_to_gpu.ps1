@@ -4,7 +4,8 @@
 # va cac file cu the trong $modelFiles (KHONG dong bo ca api/models/, weights/)
 # ==============================================================================
 param(
-    [switch]$Watch
+    [switch]$Watch,
+    [switch]$Restart
 )
 
 $serviceRoot = Split-Path -Parent $PSScriptRoot
@@ -94,7 +95,18 @@ function Sync-CodeFiles {
         }
     }
 
-    Write-Host "Da chep code. Cho job dang chay ket thuc, sau do khoi dong lai python -m workers.runner de nap code moi." -ForegroundColor Yellow
+    & ssh @sshKeyArgs -p $sshPort $remoteDest "sed -i 's/\r$//' '$remoteAppDir/scripts/start_vast.sh' && chmod +x '$remoteAppDir/scripts/start_vast.sh'"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Chua chuan hoa duoc LF cho start_vast.sh tren GPU."
+    }
+
+    if ($Restart) {
+        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Dang khoi dong lai API + GPU Worker bang start_vast.sh moi..." -ForegroundColor Cyan
+        & ssh @sshKeyArgs -p $sshPort $remoteDest "bash '$remoteAppDir/scripts/start_vast.sh'"
+        if ($LASTEXITCODE -ne 0) { throw "Khoi dong lai AI Service tren GPU that bai." }
+    } else {
+        Write-Host "Da chep code. De nap code moi tren GPU, chay lai voi -Restart hoac SSH chay: bash $remoteAppDir/scripts/start_vast.sh" -ForegroundColor Yellow
+    }
 }
 
 Sync-CodeFiles
