@@ -1,18 +1,17 @@
 # Custom Docker Image dành riêng cho GPU ảo Vast.ai (SSH Mode + CUDA 12.6.3 + PyTorch 2.8.0 + Python 3.10).
 # - Kế thừa trực tiếp image chính chủ Vast.ai (giữ nguyên SSH, Supervisor, CUDA 12.6, PyTorch 2.8.0).
-# - Gói sẵn toàn bộ requirements-gpu.txt + hf_transfer + 3 file weight nhẹ (474 MB: YOLO-Pose, DeepFashion2, SAM 2.1 Large).
-# - Tách riêng Qwen3-VL-4B-Instruct (~8.5 GB) để start_vast.sh kéo bằng hf_transfer (~15-20s) lúc khởi động.
+# - Gói sẵn toàn bộ requirements-gpu.txt + 3 file weight nhẹ (474 MB: YOLO-Pose, DeepFashion2, SAM 2.1 Large) vào /opt/yofaso-weights.
+# - Đã loại bỏ Qwen3-VL-4B-Instruct (~8.5 GB): container khởi động tức thì, không tải thêm model lớn lúc boot.
 # - TUYỆT ĐỐI không đóng gói file .env hay API key vào image!
 ARG BASE_IMAGE=vastai/pytorch:2.8.0-cuda-12.6.3-py310-24.04-2026-11-20
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/VuKhanhNguyen/YoFaSoShopVTON_AIServices"
-LABEL org.opencontainers.image.description="YoFaSo Shop VTON AI Service GPU image for Vast.ai (PyTorch 2.8 cu126 + YOLO/SAM2 + hf_transfer)"
+LABEL org.opencontainers.image.description="YoFaSo Shop VTON AI Service GPU image for Vast.ai (PyTorch 2.8 cu126 + DeepFashion2/YOLO-Pose/SAM2.1)"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    HF_HUB_ENABLE_HF_TRANSFER=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     TZ=Asia/Ho_Chi_Minh
 
@@ -34,7 +33,7 @@ RUN PY_BIN="$(for p in /venv/main/bin/python /opt/conda/bin/python $(command -v 
     echo "[BUILD] PyTorch Python: $PY_BIN" && \
     "$PY_BIN" -m pip install --no-cache-dir --upgrade pip && \
     "$PY_BIN" -m pip install --no-cache-dir -r /opt/yofaso-ai/requirements-gpu.txt && \
-    "$PY_BIN" -c "import torch, cv2, ultralytics, transformers, accelerate, fal_client, hf_transfer, fastapi, uvicorn; print('ALL GPU DEPS OK:', torch.__version__)"
+    "$PY_BIN" -c "import torch, cv2, ultralytics, huggingface_hub, fal_client, fastapi, uvicorn; print('ALL GPU DEPS OK:', torch.__version__)"
 
 # 4. Bake sẵn 3 file weight nhẹ (tổng 474 MB) vào /opt/yofaso-weights
 RUN PY_BIN="$(cat /opt/yofaso-python)" && \

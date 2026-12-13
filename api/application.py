@@ -211,7 +211,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"name": "DeepFashion2", "present": settings.deepfashion_weights.is_file()},
                 {"name": "YOLO Pose", "present": settings.pose_weights.is_file()},
                 {"name": "SAM 2.1 Large", "present": settings.sam2_weights.is_file()},
-                {"name": "Qwen3-VL-4B (Admin)", "present": settings.vlm_model_dir.is_dir()},
                 {"name": f"Cloud VTON ({settings.vton_provider})", "present": settings.has_vton_credentials()},
             ],
             "inferenceVerified": False,

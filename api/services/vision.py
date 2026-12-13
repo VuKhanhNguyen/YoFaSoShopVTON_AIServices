@@ -131,7 +131,7 @@ class Vision:
                         if init_bool.any():
                             intersection = float(np.logical_and(sam_mask, init_bool).sum())
                             overlap = intersection / float(sam_mask.sum())
-                            # Ràng buộc hình học theo VLM_and_SAM.md: SAM mask phải nằm tối thiểu 65% trong detection mask
+                            # Ràng buộc hình học: SAM mask phải nằm tối thiểu 65% trong detection mask
                             if overlap >= 0.65:
                                 return sam_mask
                             return initial_mask
@@ -139,51 +139,6 @@ class Vision:
         except Exception:
             pass
         return initial_mask
-
-    def protect_hands_with_sam(self, image, pose_context, person_silhouette=None):
-        """Bóc tách vùng bàn tay/cổ tay từ SAM 2 kết hợp keypoints YOLO Pose để bảo vệ tay."""
-        sam_model = self.load_sam()
-        if sam_model is None or pose_context is None:
-            return None
-        try:
-            import numpy as np
-            keypoints = pose_context.get("keypoints")
-            confidences = pose_context.get("confidences")
-            if keypoints is None or len(keypoints) < 11:
-                return None
-
-            wrist_boxes = []
-            shoulder_span = abs(float(keypoints[6][0] - keypoints[5][0])) if len(keypoints) > 6 else 100.0
-            radius = max(20, int(round(shoulder_span * 0.12)))
-
-            for wrist_idx in (9, 10):
-                if confidences[wrist_idx] >= 0.35:
-                    wx, wy = float(keypoints[wrist_idx][0]), float(keypoints[wrist_idx][1])
-                    box = [
-                        max(0, int(wx - radius)),
-                        max(0, int(wy - radius)),
-                        min(image.width - 1, int(wx + radius)),
-                        min(image.height - 1, int(wy + radius)),
-                    ]
-                    wrist_boxes.append(box)
-
-            if not wrist_boxes:
-                return None
-
-            device = self._device or _resolve_vision_device(getattr(self.settings, "vision_device", "cuda"))
-            results = sam_model(image, bboxes=wrist_boxes, device=device, verbose=False)
-            if not results or len(results) == 0 or results[0].masks is None:
-                return None
-
-            masks_tensor = results[0].masks.data.cpu().numpy()
-            combined_hands = np.any(masks_tensor > 0.5, axis=0)
-
-            if person_silhouette is not None:
-                combined_hands &= person_silhouette
-
-            return combined_hands
-        except Exception:
-            return None
 
     def validate_person(self, image) -> dict:
         """Đòi người confidence>=.35, diện tích>=8%, >=5 điểm và thấy vai/hông."""
@@ -446,7 +401,7 @@ class Vision:
             if not binary.any():
                 binary = np.ones((rgb.height, rgb.width), dtype=bool)
 
-            # Contract bóc tách chuẩn theo product_reference_analysis_colab.ipynb & VLM_and_SAM.md:
+            # Contract bóc tách chuẩn (product_reference_analysis_colab.ipynb):
             # 1. Làm mềm alpha ở biên bằng GaussianBlur (Feathering chống răng cưa/rách viền)
             # 2. Toàn bộ nền ngoài alpha = 0 (trong suốt 100%)
             # 3. Crop sát garment với 3% padding

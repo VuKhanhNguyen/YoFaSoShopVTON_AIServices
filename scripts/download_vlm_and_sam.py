@@ -1,12 +1,10 @@
-"""Download official checkpoints for SAM 2.1 Large and VLM (Qwen3-VL-4B-Instruct / Florence-2).
+"""Download official checkpoints for SAM 2.1 (Segment Anything 2.1).
 
-- SAM 2.1 weights are placed in `weights/sam2/` (mặc định chỉ tải `sam2.1_l.pt` ~428 MB)
-- VLM model repositories are placed in `api/models/vlm/` (mặc định `Qwen/Qwen3-VL-4B-Instruct` ~8.5 GB BF16)
+- SAM 2.1 weights are placed in `weights/sam2/` (mặc định tải `sam2.1_l.pt` ~428 MB).
 """
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import sys
 import urllib.request
@@ -15,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-MIN_FREE_GIB = 15
+MIN_FREE_GIB = 2
 
 # Official Checkpoint Sources (Ultralytics v8.3.0 & Meta)
 SAM_URLS = {
@@ -29,19 +27,6 @@ SAM_URLS = {
     "meta_sam2.1_tiny": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
 }
 
-VLM_REPOS = {
-    "qwen": {
-        "repo_id": "Qwen/Qwen3-VL-4B-Instruct",
-        "description": "Alibaba Qwen3-VL-4B-Instruct (BF16 Vision-Language model ~8.5 GB)",
-        "folder": "Qwen3-VL-4B-Instruct",
-    },
-    "florence": {
-        "repo_id": "microsoft/Florence-2-base",
-        "description": "Microsoft Florence-2-base (Vision-Language model ~0.9 GB)",
-        "folder": "Florence-2-base",
-    },
-}
-
 
 def configure_console() -> None:
     """Ensure utf-8 console output for Windows/Linux."""
@@ -53,7 +38,7 @@ def configure_console() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Tải tự động checkpoint chính thức cho SAM 2.1 Large và VLM (Qwen3-VL-4B-Instruct)."
+        description="Tải tự động checkpoint chính thức cho SAM 2.1 (mặc định: sam2.1_l.pt ~428 MB)."
     )
     parser.add_argument(
         "--sam-variant",
@@ -62,22 +47,10 @@ def parse_args() -> argparse.Namespace:
         help="Lựa chọn biến thể SAM 2.1 cần tải (default: sam2.1_l.pt ~428 MB).",
     )
     parser.add_argument(
-        "--vlm-model",
-        choices=["qwen", "florence", "both", "skip"],
-        default="qwen",
-        help="Lựa chọn VLM cần tải (default: Qwen/Qwen3-VL-4B-Instruct).",
-    )
-    parser.add_argument(
         "--sam-dir",
         type=Path,
         default=ROOT / "weights" / "sam2",
         help="Thư mục đích lưu trọng số SAM 2.1 (mặc định: weights/sam2/).",
-    )
-    parser.add_argument(
-        "--vlm-dir",
-        type=Path,
-        default=ROOT / "api" / "models" / "vlm",
-        help="Thư mục đích lưu mô hình VLM (mặc định: api/models/vlm/).",
     )
     parser.add_argument(
         "--dry-run",
@@ -137,37 +110,15 @@ def download_file_with_progress(url: str, dest_path: Path) -> None:
         raise RuntimeError(f"Lỗi khi tải {url}: {exc}") from exc
 
 
-def download_hf_repo(repo_id: str, local_dir: Path, hf_token: str | None = None) -> None:
-    """Download a full model snapshot directly into local_dir (không nhân đôi bản sao trong HF cache)."""
-    # Kích hoạt hf_transfer trước khi import huggingface_hub để tăng tốc kéo Qwen3-VL lên ~400-800 MB/s trên GPU cloud
-    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-    try:
-        from huggingface_hub import snapshot_download
-    except ImportError:
-        raise RuntimeError("Cần cài huggingface-hub: pip install huggingface-hub>=0.25.2")
-
-    print(f"  [HUGGINGFACE] Bắt đầu tải snapshot {repo_id}...")
-    local_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=local_dir,
-        token=hf_token,
-        ignore_patterns=["*.msgpack", "*.h5", "*.ot", "flax_model*"],
-    )
-    print(f"  [HOÀN THÀNH] Snapshot {repo_id} đã lưu tại {local_dir}")
-
-
 def main() -> int:
     configure_console()
     args = parse_args()
 
     sam_dir = args.sam_dir.expanduser().resolve()
-    vlm_dir = args.vlm_dir.expanduser().resolve()
 
     print("=" * 76)
-    print("YoFaSoShop_AIService · Trình tải tự động SAM 2.1 Large & Qwen3-VL-4B (BF16)")
+    print("YoFaSoShop_AIService · Trình tải tự động SAM 2.1 Large")
     print(f"SAM 2.1 Target: {sam_dir}")
-    print(f"VLM Target    : {vlm_dir}")
     print("=" * 76)
 
     # 1. Kiểm tra dung lượng đĩa
@@ -200,15 +151,6 @@ def main() -> int:
             (SAM_URLS["meta_sam2.1_tiny"], sam_dir / "sam2.1_hiera_tiny.pt"),
         ]
 
-    # 3. Xác định danh sách VLM cần tải
-    vlm_targets: list[tuple[str, Path]] = []
-    if args.vlm_model in ("qwen", "both"):
-        q = VLM_REPOS["qwen"]
-        vlm_targets.append((q["repo_id"], vlm_dir / q["folder"]))
-    if args.vlm_model in ("florence", "both"):
-        f = VLM_REPOS["florence"]
-        vlm_targets.append((f["repo_id"], vlm_dir / f["folder"]))
-
     # In kế hoạch
     print("\n[KẾ HOẠCH TẢI]:")
     if sam_targets:
@@ -218,25 +160,9 @@ def main() -> int:
     else:
         print("  1. SAM 2.1: Bỏ qua (skip).")
 
-    if vlm_targets:
-        print("  2. VLM Repositories:")
-        for repo_id, p in vlm_targets:
-            print(f"     - {repo_id} -> {p}")
-    else:
-        print("  2. VLM: Bỏ qua (skip).")
-
     if args.dry_run:
         print("\n[DRY-RUN] Kiểm tra thành công. Không có file nào được tải xuống.")
         return 0
-
-    # Lấy token Hugging Face nếu có trong .env
-    token = None
-    env_file = ROOT / ".env"
-    if env_file.is_file():
-        from dotenv import load_dotenv
-
-        load_dotenv(env_file, override=False)
-        token = os.getenv("HF_TOKEN") or None
 
     # Thực thi tải SAM 2.1
     if sam_targets:
@@ -244,14 +170,8 @@ def main() -> int:
         for url, dest in sam_targets:
             download_file_with_progress(url, dest)
 
-    # Thực thi tải VLM
-    if vlm_targets:
-        print("\n===> BẮT ĐẦU TẢI VLM REPOSITORIES TỪ HUGGING FACE...")
-        for repo_id, dest in vlm_targets:
-            download_hf_repo(repo_id, dest, hf_token=token)
-
     print("\n" + "=" * 76)
-    print("HOÀN TẤT TẢI SAM 2.1 LARGE + QWEN3-VL-4B-INSTRUCT (BF16)!")
+    print("HOÀN TẤT TẢI SAM 2.1!")
     print("=" * 76)
     return 0
 

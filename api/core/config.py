@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Ràng buộc chống phân mảnh bộ nhớ VRAM theo VLM_and_SAM.md
+# Ràng buộc chống phân mảnh bộ nhớ VRAM trên GPU
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # Giới hạn thread BLAS/OpenMP/OpenCV/Rayon về 1 để tránh chạm cgroup pids.max (vd. 256 trên Vast.ai)
 # gây lỗi pthread_create EAGAIN -> CUDA Error 304 / device busy khi chạy kèm uvicorn + worker.
@@ -36,9 +36,7 @@ class Settings(BaseSettings):
     deepfashion_weights: Path = ROOT / "weights/deepfashion2_yolov8s-seg.pt"
     pose_weights: Path = ROOT / "weights/yolo26s-pose.pt"
     sam2_weights: Path = ROOT / "weights/sam2/sam2.1_l.pt"
-    vlm_model_dir: Path = ROOT / "api/models/vlm/Qwen3-VL-4B-Instruct"
     enable_sam2: bool = True
-    enable_vlm: bool = True
     vision_device: str = "cpu"
     hf_home: Path = ROOT / ".cache/huggingface"
     hf_token: SecretStr | None = None
@@ -136,7 +134,7 @@ class Settings(BaseSettings):
             raise ValueError("genlook_bleed_delta_e phải lớn hơn 0")
         if self.genlook_keep_for_days not in (1, 3, 7):
             raise ValueError("genlook_keep_for_days phải là 1, 3 hoặc 7")
-        for field in ("runtime_dir", "deepfashion_weights", "pose_weights", "hf_home", "sam2_weights", "vlm_model_dir"):
+        for field in ("runtime_dir", "deepfashion_weights", "pose_weights", "hf_home", "sam2_weights"):
             path = getattr(self, field).expanduser()
             setattr(self, field, (ROOT / path).resolve() if not path.is_absolute() else path.resolve())
         return self

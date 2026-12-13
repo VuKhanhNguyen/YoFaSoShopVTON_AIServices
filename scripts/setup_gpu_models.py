@@ -1,8 +1,8 @@
-"""Script thiết lập trọn gói mô hình local trên máy chủ GPU thuê (Vast.ai 24GB VRAM / 40GB Disk).
+"""Script thiết lập trọn gói mô hình local trên máy chủ GPU thuê (Vast.ai).
 
-Đã loại bỏ hoàn toàn OOTDiffusion (VTON chuyển sang Cloud Provider FASHN v1.6 qua fal.ai).
-Chỉ tải các mô hình local phục vụ validation & Admin CRUD:
-1. Trọng số SAM 2.1 Large (sam2.1_l.pt ~428 MB) & VLM Qwen3-VL-4B-Instruct (BF16 ~8.5 GB)
+Đã loại bỏ hoàn toàn OOTDiffusion và Qwen3-VL-4B (VTON chạy qua Cloud Provider FASHN v1.6 / Genlook / Kling O1).
+Chỉ tải 3 trọng số vision local nhẹ (~474 MB) phục vụ validation & Admin tách nền:
+1. Trọng số SAM 2.1 Large (sam2.1_l.pt ~428 MB)
 2. Trọng số DeepFashion2 (YOLOv8s-seg ~23 MB) & YOLO26-Pose (~23 MB)
 """
 from __future__ import annotations
@@ -53,25 +53,23 @@ def check_vton_key_status() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Master Setup: Tải mô hình local (SAM 2.1 Large, Qwen3-VL-4B-Instruct, DeepFashion2, YOLO-Pose) cho GPU server. Không tải OOTDiffusion."
+        description="Master Setup: Tải 3 trọng số vision local (SAM 2.1 Large, DeepFashion2, YOLO-Pose) cho GPU server."
     )
     parser.add_argument("--dry-run", action="store_true", help="Chỉ kiểm tra, không tải dữ liệu.")
-    parser.add_argument("--skip-vlm-sam", action="store_true", help="Bỏ qua SAM 2.1 và Qwen3-VL-4B-Instruct.")
-    parser.add_argument("--skip-vlm", action="store_true", help="Chỉ tải SAM 2.1 Large, bỏ qua Qwen3-VL-4B-Instruct.")
+    parser.add_argument("--skip-sam", action="store_true", help="Bỏ qua tải SAM 2.1 Large.")
     args = parser.parse_args()
 
     print("=" * 76)
-    print("YoFaSoShop AI Service · Setup Models (SAM 2.1 Large + Qwen3-VL-4B · No OOTD)")
+    print("YoFaSoShop AI Service · Setup Models (SAM 2.1 Large + DeepFashion2 + YOLO-Pose)")
     print("=" * 76)
 
     python_bin = sys.executable
 
-    # 1. Tải SAM 2.1 Large & Qwen3-VL-4B-Instruct (phục vụ bóc tách nền & phân tích sản phẩm Admin CRUD)
-    if not args.skip_vlm_sam:
-        vlm_mode = "skip" if args.skip_vlm else "qwen"
-        print(f"\n>>> [BƯỚC 1/2] Kiểm tra & tải SAM 2.1 Large và VLM ({vlm_mode})...")
-        vlm_script = ROOT / "scripts" / "download_vlm_and_sam.py"
-        cmd = [python_bin, str(vlm_script), "--sam-variant", "default", "--vlm-model", vlm_mode]
+    # 1. Tải SAM 2.1 Large (phục vụ bóc tách nền sắc nét phía Admin)
+    if not args.skip_sam:
+        print("\n>>> [BƯỚC 1/2] Kiểm tra & tải SAM 2.1 Large...")
+        sam_script = ROOT / "scripts" / "download_vlm_and_sam.py"
+        cmd = [python_bin, str(sam_script), "--sam-variant", "default"]
         if args.dry_run:
             cmd.append("--dry-run")
         run_subscript(cmd)
