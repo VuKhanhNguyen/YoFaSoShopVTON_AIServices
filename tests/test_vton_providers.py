@@ -193,7 +193,7 @@ def test_provider_errors_and_download_ssrf_guard(settings, tmp_path, monkeypatch
 
 
 def test_pipeline_real_tryon_uses_fashn_and_sets_evaluated_quality(settings, monkeypatch):
-    """End-to-end Pipeline.tryon() chế độ real: YOLO validation -> FASHN -> lưu asset PNG, không gọi OOTD/VLM."""
+    """End-to-end Pipeline.tryon() chế độ real: YOLO validation -> FASHN -> lưu asset PNG, không gọi OOTD."""
     settings.ai_mode = "real"
     settings.fal_key = "real-fal-test-key"
     pipeline = Pipeline(settings)
@@ -208,13 +208,12 @@ def test_pipeline_real_tryon_uses_fashn_and_sets_evaluated_quality(settings, mon
     cutout.save(buf, "PNG")
     garment_asset = pipeline.assets.upload(buf.getvalue(), "garment")
 
-    # Mock YOLO pose validation thành công -> full_body; đảm bảo VLM KHÔNG bị gọi
+    # Mock YOLO pose validation thành công -> full_body
     monkeypatch.setattr(
         pipeline.vision,
         "validate_person",
         lambda img: {"accepted": True, "personFrame": "full_body", "simulated": False, "warnings": []},
     )
-    monkeypatch.setattr(pipeline.vlm, "load", lambda: pytest.fail("VLM không được gọi trong VTON!"))
 
     fake_fal = _FakeFalClient()
     monkeypatch.setitem(sys.modules, "fal_client", fake_fal)
@@ -283,6 +282,8 @@ def test_real_health_ready_does_not_require_ootdiffusion(settings, tmp_path):
         assert models.status_code == 200
         assert "fal-secret-do-not-expose" not in models.text
         assert all("OOTDiffusion" not in m["name"] for m in models.json()["models"])
+        assert all("Qwen" not in m["name"] and "VLM" not in m["name"] for m in models.json()["models"])
+        assert any(m["name"] == "SAM 2.1 Large" for m in models.json()["models"])
         cfg = c.get("/internal/v1/config-check")
         assert cfg.status_code == 200 and cfg.json()["vtonReady"] is True
         assert "fal-secret-do-not-expose" not in cfg.text
@@ -994,64 +995,4 @@ def test_pipeline_genlook_auto_fallbacks_to_fashn_strict_mask_on_bleed(settings,
     assert result2["provider"]["provider"] == "genlook"
     assert result2["provider"]["bleedGuard"]["fallbackApplied"] is False
     assert result2["provider"]["bleedGuard"]["fallbackSkippedReason"] == "fal_key_missing"
-
-
-def test_vlm_analyze_garment_uses_reference_image_when_provided(settings, monkeypatch):
-    """Qwen3-VL nhận kèm ảnh mẫu tham chiếu (--ref) khi phân tích sản phẩm và trả thêm vtonWearNote."""
-    import types
-
-    from api.services.vlm import VLMService
-
-    vlm = VLMService(settings)
-    seen_images = []
-
-    class _FakeTensor:
-        shape = (1, 4)
-
-        def to(self, device):
-            return self
-
-    class _FakeProcessor:
-        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
-            return "prompt"
-
-        def __call__(self, text, images, padding=True, return_tensors="pt"):
-            seen_images.extend(images)
-            return {"input_ids": _FakeTensor()}
-
-        def decode(self, tokens, skip_special_tokens=True):
-            return (
-                '{"garmentLength":"SHORT","collar":"shirt collar","fabric":"eyelet lace",'
-                '"hasProminentText":false,"caption":"cream floral eyelet lace",'
-                '"vtonWearNote":"Short-sleeved peplum top ending at upper hip worn over a separate bottom."}'
-            )
-
-    class _FakeModel:
-        def parameters(self):
-            yield types.SimpleNamespace(device="cpu")
-
-        def generate(self, **kwargs):
-            return [[0, 1, 2, 3, 4, 5]]
-
-    class _Ctx:
-        def __enter__(self):
-            return None
-
-        def __exit__(self, *args):
-            return False
-
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(inference_mode=lambda: _Ctx()))
-    vlm.model = _FakeModel()
-    vlm.processor = _FakeProcessor()
-
-    attrs = vlm.analyze_garment(
-        Image.new("RGB", (600, 800), "ivory"),
-        reference_image=Image.new("RGB", (600, 800), "white"),
-    )
-    assert len(seen_images) == 2
-    assert attrs["garmentLength"] == "SHORT"
-    assert "peplum top" in attrs["vtonWearNote"]
-
-
-
 

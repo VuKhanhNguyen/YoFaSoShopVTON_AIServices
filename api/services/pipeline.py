@@ -1,4 +1,4 @@
-"""Pipeline thật/giả lập: Admin dùng DeepFashion2+SAM2.1+Qwen3-VL; VTON dùng Cloud Provider (FASHN v1.6)."""
+"""Pipeline thật/giả lập: Admin dùng DeepFashion2+SAM2.1; VTON dùng Cloud Provider (FASHN v1.6)."""
 import json
 import logging
 import shutil
@@ -17,17 +17,14 @@ logger = logging.getLogger("yofaso.pipeline")
 
 
 class Pipeline:
-    """Một instance trong worker; cache detector vision local và VLM cho Admin."""
+    """Một instance trong worker; cache detector vision local cho Admin và validation."""
 
     def __init__(self, settings):
-        """Chuẩn bị storage, detector vision và VLM (Admin), không nạp OOTDiffusion."""
+        """Chuẩn bị storage và detector vision local, không nạp OOTDiffusion."""
         self.settings = settings
         self.store = Store(settings)
         self.assets = Assets(settings, self.store)
         self.vision = Vision(settings)
-        from api.services.vlm import VLMService
-
-        self.vlm = VLMService(settings)
 
     def run(self, job: dict, progress_cb=None) -> dict:
         """Chọn tác vụ theo kind; cờ simulated xuyên suốt input/output và job."""
@@ -77,11 +74,10 @@ class Pipeline:
         )
 
     def product(self, payload, job_id):
-        """Một sản phẩm nhiều biến thể: joint category, mask đồng bộ (DeepFashion2+SAM2), màu riêng, VLM."""
+        """Một sản phẩm nhiều biến thể: joint category, mask đồng bộ (DeepFashion2+SAM2), màu riêng."""
         ids = payload["productAssetIds"]
         images = [self.assets.open(aid, {"garment"}).convert("RGB") for aid in ids]
         simulated = self.settings.ai_mode == "mock"
-        ref_images = []
         if simulated:
             category = payload.get("categoryOverride") or self.settings.mock_category
             masks = [self.mock_mask(image) for image in images]
@@ -105,7 +101,6 @@ class Pipeline:
                 for aid in payload["referenceAssetIds"]:
                     image = self.assets.open(aid, {"reference"}).convert("RGB")
                     self.vision.validate_person(image)
-                    ref_images.append(image)
                     references.append({"original_name": aid, "path": self.assets.path(aid), "pose": p.best_pose(image), "candidates": p.fashion_candidates(image)})
                 p.CATEGORY_OVERRIDE = None
                 label, _, resolution, _ = p.resolve_session_category(products, references)
@@ -143,12 +138,6 @@ class Pipeline:
                 fit = p.aggregate_reference_fit([p.analyze_model_reference(item) for item in references])
                 if consistency.get("trouser_topology_source") == "mask_consensus" and category != "lower_body":
                     raise ServiceError("CATEGORY_REVIEW_REQUIRED", "Mask đa số cho thấy quần; cần duyệt category trước khi công bố.")
-        vlm_attributes = None
-        if not simulated and getattr(self.settings, "enable_vlm", True) and images:
-            vlm_attributes = self.vlm.analyze_garment(
-                images[0],
-                reference_image=ref_images[0] if ref_images else None,
-            )
         variants = []
         for aid, image, mask, label, color, qa in zip(ids, images, masks, labels, colors, quality):
             cutout, asset_mask = self.visual_assets(image, mask, job_id)
@@ -160,7 +149,6 @@ class Pipeline:
         return {
             "productId": payload["productId"], "vtonCategory": category, "variants": variants,
             "referenceFit": fit, "variantMaskConsistency": consistency, "simulated": simulated,
-            **({"vlmAttributes": vlm_attributes} if vlm_attributes else {}),
             "warnings": ["MOCK: category, màu, mask và fit chỉ phục vụ kiểm thử."] if simulated else ["Metadata heuristic; chủ shop duyệt trước khi ghi catalog."],
         }
 
@@ -195,7 +183,7 @@ class Pipeline:
         return self.real_tryon(person, garment, payload, job_id, decision, progress_cb=progress_cb)
 
     def real_tryon(self, person, garment, payload, job_id, decision, progress_cb=None):
-        """Thử đồ thật qua Cloud VTON Provider (FASHN v1.6 / Kling), không qua OOTD/VLM QA."""
+        """Thử đồ thật qua Cloud VTON Provider (FASHN v1.6 / Genlook / Kling), không qua OOTD."""
         def report(pct, stage, msg):
             if progress_cb:
                 progress_cb(pct, stage, msg)

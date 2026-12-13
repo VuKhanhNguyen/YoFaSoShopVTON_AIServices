@@ -15,7 +15,7 @@ if [ ! -f "$APP_DIR/api/main.py" ] && [ -d "$BAKED_APP" ]; then
 fi
 
 cd "$APP_DIR"
-mkdir -p "$APP_DIR/data/runtime" "$APP_DIR/weights/sam2" "$APP_DIR/api/models/vlm"
+mkdir -p "$APP_DIR/data/runtime" "$APP_DIR/weights/sam2"
 
 # 2. Gắn sẵn 3 file weight nhẹ đã bake trong image (474 MB) nếu chưa có trong /workspace
 if [ -f "$BAKED_WEIGHTS/deepfashion2_yolov8s-seg.pt" ] && [ ! -e "$APP_DIR/weights/deepfashion2_yolov8s-seg.pt" ]; then
@@ -68,12 +68,10 @@ GENLOOK_BLEED_DELTA_E=${GENLOOK_BLEED_DELTA_E:-16.0}
 HF_TOKEN=${HF_TOKEN:-}
 VISION_DEVICE=${VISION_DEVICE:-cuda}
 ENABLE_SAM2=${ENABLE_SAM2:-true}
-ENABLE_VLM=${ENABLE_VLM:-true}
 RUNTIME_DIR=$APP_DIR/data/runtime
 DEEPFASHION_WEIGHTS=$APP_DIR/weights/deepfashion2_yolov8s-seg.pt
 POSE_WEIGHTS=$APP_DIR/weights/yolo26s-pose.pt
 SAM2_WEIGHTS=$APP_DIR/weights/sam2/sam2.1_l.pt
-VLM_MODEL_DIR=$APP_DIR/api/models/vlm/Qwen3-VL-4B-Instruct
 HF_HOME=$APP_DIR/.cache/huggingface
 EOF
   else
@@ -84,8 +82,7 @@ EOF
   fi
 fi
 
-# 5. Kéo tự động Qwen3-VL-4B-Instruct (~8.5 GB) bằng hf_transfer (~15-20s trên mạng datacenter; bỏ qua nếu đã có)
-export HF_HUB_ENABLE_HF_TRANSFER=1
+# 5. Kiểm tra đủ 3 file weight nhẹ (SAM 2.1 Large, DeepFashion2, YOLO26-Pose — đã symlink sẵn từ /opt/yofaso-weights; chỉ tải nếu thiếu)
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 "$PYTHON_BIN" scripts/setup_gpu_models.py
 

@@ -26,7 +26,7 @@ def main():
         token=token,
     )
     assert Path(target).resolve() == settings.deepfashion_weights
-    print("DeepFashion2 checkpoint download complete. Chạy scripts/setup_gpu_models.py để tải đầy đủ SAM 2.1 Large + Qwen3-VL-4B + YOLO-Pose.")
+    print("DeepFashion2 checkpoint download complete. Chạy scripts/setup_gpu_models.py để tải đầy đủ SAM 2.1 Large + YOLO-Pose.")
 
 
 if __name__ == "__main__":
