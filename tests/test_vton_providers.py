@@ -492,7 +492,7 @@ def test_genlook_202_polling_errors_and_health_ready(settings, tmp_path):
         assert cfg.json()["genlookOuterwearLayerEnabled"] is True
         assert cfg.json()["genlookPreserveBottomLayerEnabled"] is True
         assert cfg.json()["genlookBleedGuardEnabled"] is True
-        assert cfg.json()["bleedGuardVersion"] == 3
+        assert cfg.json()["bleedGuardVersion"] == 4
         assert cfg.json()["fashnFallbackReady"] is False
         assert "gk_poll_secret" not in cfg.text
 
@@ -1350,4 +1350,226 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
     assert genlook_calls[-1].get("preservedGarmentLabel") == "skirt"
     assert received_orig_mask == [True]
     assert result4["provider"]["bleedGuard"]["pixelRestoreApplied"] is True
+
+
+def test_select_person_lower_garment_rejects_bare_leg_trousers_and_keeps_real_bottoms():
+    """Filter out DeepFashion2 bare-leg trousers hallucinations while keeping real skirts, shorts, and trousers."""
+    from api.services.vision import select_person_lower_garment
+
+    h, w = 800, 440
+    skin_rgb = (205, 168, 146)
+    bg_rgb = (232, 228, 224)
+    navy_rgb = (30, 50, 86)
+    grey_skirt_rgb = (155, 152, 156)
+    jeans_rgb = (78, 108, 146)
+    beige_pants_rgb = (186, 174, 158)
+
+    xy = np.zeros((17, 2), dtype=float)
+    conf = np.zeros(17, dtype=float)
+    xy[0], conf[0] = (220.0, 120.0), 0.95
+    xy[5], conf[5] = (155.0, 210.0), 0.95
+    xy[6], conf[6] = (285.0, 210.0), 0.95
+    xy[11], conf[11] = (175.0, 420.0), 0.95
+    xy[12], conf[12] = (265.0, 420.0), 0.95
+    pose = {"xy": xy, "conf": conf, "box": np.array([120.0, 70.0, 320.0, 760.0])}
+
+    def _base_person():
+        arr = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+        arr[80:195, 185:255] = skin_rgb   # Face + neck
+        arr[200:360, 145:295] = navy_rgb  # Shirt
+        return arr
+
+    # Case 1: Full-body grey skirt + bare legs where fake trousers has higher confidence and 2x bbox area
+    arr_skirt = _base_person()
+    arr_skirt[355:500, 140:300] = grey_skirt_rgb
+    arr_skirt[500:720, 170:270] = skin_rgb
+    skirt_mask = np.zeros((h, w), dtype=bool)
+    skirt_mask[355:500, 140:300] = True
+    fake_trousers_mask = np.zeros((h, w), dtype=bool)
+    fake_trousers_mask[495:720, 170:270] = True
+    items_skirt = [
+        ({"label": "skirt", "confidence": 0.85, "box": [140.0, 355.0, 300.0, 500.0]}, skirt_mask),
+        ({"label": "trousers", "confidence": 0.88, "box": [150.0, 355.0, 290.0, 720.0]}, fake_trousers_mask),
+    ]
+    picked = select_person_lower_garment(Image.fromarray(arr_skirt), items_skirt, pose=pose)
+    assert picked is not None and picked[0]["label"] == "skirt"
+
+    # Case 2: Shorts + bare legs -> picks shorts over higher-conf fake trousers
+    items_shorts = [
+        ({"label": "shorts", "confidence": 0.83, "box": [140.0, 355.0, 300.0, 470.0]}, skirt_mask),
+        ({"label": "trousers", "confidence": 0.86, "box": [150.0, 355.0, 290.0, 720.0]}, fake_trousers_mask),
+    ]
+    picked_shorts = select_person_lower_garment(Image.fromarray(arr_skirt), items_shorts, pose=pose)
+    assert picked_shorts is not None and picked_shorts[0]["label"] == "shorts"
+
+    # Case 3: Mini-dress + bare-leg trousers only -> returns None (do not treat bare legs as trousers)
+    picked_dress_legs = select_person_lower_garment(
+        Image.fromarray(arr_skirt),
+        [({"label": "trousers", "confidence": 0.86, "box": [150.0, 355.0, 290.0, 720.0]}, fake_trousers_mask)],
+        pose=pose,
+    )
+    assert picked_dress_legs is None
+
+    # Case 4: Real blue jeans and real beige trousers covering hips -> keep trousers
+    for pants_rgb in (jeans_rgb, beige_pants_rgb):
+        arr_pants = _base_person()
+        arr_pants[355:720, 155:285] = pants_rgb
+        pants_mask = np.zeros((h, w), dtype=bool)
+        pants_mask[355:720, 155:285] = True
+        picked_pants = select_person_lower_garment(
+            Image.fromarray(arr_pants),
+            [({"label": "trousers", "confidence": 0.84, "box": [155.0, 355.0, 285.0, 720.0]}, pants_mask)],
+            pose=pose,
+        )
+        assert picked_pants is not None and picked_pants[0]["label"] == "trousers"
+
+    # Case 5: Real blue jeans under long tunic (hip_cov=0, non-skin fabric) -> still keep trousers
+    arr_tunic = _base_person()
+    arr_tunic[200:490, 140:300] = navy_rgb
+    arr_tunic[490:720, 165:275] = jeans_rgb
+    jeans_below_mask = np.zeros((h, w), dtype=bool)
+    jeans_below_mask[490:720, 165:275] = True
+    picked_tunic = select_person_lower_garment(
+        Image.fromarray(arr_tunic),
+        [({"label": "trousers", "confidence": 0.85, "box": [165.0, 490.0, 275.0, 720.0]}, jeans_below_mask)],
+        pose=pose,
+    )
+    assert picked_tunic is not None and picked_tunic[0]["label"] == "trousers"
+
+
+def test_measure_preserved_region_bleed_catches_lower_extension_and_skirt_to_shorts_shape_change():
+    """Detect grey trouser extension onto bare legs and skirt-to-shorts shape drift without false positives."""
+    from api.services.vision import measure_preserved_region_bleed
+
+    h, w = 700, 360
+    bg_rgb = (232, 228, 224)
+    skin_rgb = (205, 168, 146)
+    skirt_rgb = (155, 152, 156)
+    top_rgb = (242, 238, 228)
+
+    orig = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+    orig[120:260, 110:250] = (30, 52, 90)
+    orig[260:390, 100:260] = skirt_rgb
+    orig[390:620, 130:230] = skin_rgb  # Bare legs below skirt
+
+    skirt_mask = np.zeros((h, w), dtype=bool)
+    skirt_mask[260:390, 100:260] = True
+    new_top_mask = np.zeros((h, w), dtype=bool)
+    new_top_mask[120:285, 105:255] = True
+    pose = {"box": np.array([95.0, 60.0, 265.0, 650.0])}
+
+    # Case 1: Same-color grey trouser strips hallucinated down bare legs below skirt
+    ext_out = orig.copy()
+    ext_out[120:285, 105:255] = top_rgb
+    ext_out[390:610, 125:155] = (130, 130, 132)
+    ext_out[390:610, 205:235] = (130, 130, 132)
+    res_ext = measure_preserved_region_bleed(
+        Image.fromarray(orig),
+        Image.fromarray(ext_out),
+        skirt_mask,
+        new_top_mask,
+        "upper_body",
+        pose=pose,
+    )
+    assert res_ext["bleedDetected"] is True
+    assert res_ext["reason"] == "lower_garment_extension"
+
+    # Case 2: Grey pleated skirt morphed into tighter grey shorts (shape change, moderate deltaE)
+    shorts_out = orig.copy()
+    shorts_out[120:285, 105:255] = top_rgb
+    shorts_out[285:390, 100:130] = bg_rgb  # Flared left skirt edge erased
+    shorts_out[285:390, 230:260] = bg_rgb  # Flared right skirt edge erased
+    shorts_out[285:390, 130:230] = (135, 135, 138)
+    res_shape = measure_preserved_region_bleed(
+        Image.fromarray(orig),
+        Image.fromarray(shorts_out),
+        skirt_mask,
+        new_top_mask,
+        "upper_body",
+        orig_preserved_label="skirt",
+        result_preserved_label="shorts",
+        pose=pose,
+    )
+    assert res_shape["bleedDetected"] is True
+    assert res_shape["reason"] == "preserved_region_shape_changed"
+
+    # Case 3: Clean result — skirt and bare legs preserved -> ok
+    good_out = orig.copy()
+    good_out[120:285, 105:255] = top_rgb
+    res_good = measure_preserved_region_bleed(
+        Image.fromarray(orig),
+        Image.fromarray(good_out),
+        skirt_mask,
+        new_top_mask,
+        "upper_body",
+        orig_preserved_label="skirt",
+        result_preserved_label="skirt",
+        pose=pose,
+    )
+    assert res_good["bleedDetected"] is False
+    assert res_good["reason"] == "ok"
+
+
+def test_restore_preserved_region_pixels_cleans_below_skirt_trouser_strips_without_restoring_old_sleeves():
+    """Restore both original skirt and bare legs below it without bringing back old blue long sleeves on forearms."""
+    from api.services.vision import restore_preserved_region_pixels
+
+    h, w = 700, 360
+    bg_rgb = (232, 228, 224)
+    skin_rgb = (205, 168, 146)
+    blue_sleeve_rgb = (28, 52, 92)
+    grey_skirt_rgb = (155, 152, 156)
+    white_peplum_rgb = (244, 240, 232)
+    hallucinated_grey = (120, 122, 125)
+
+    orig = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+    orig[120:270, 115:245] = blue_sleeve_rgb  # Old blue torso
+    orig[150:350, 82:112] = blue_sleeve_rgb   # Old blue left long sleeve beside skirt
+    orig[150:350, 248:278] = blue_sleeve_rgb  # Old blue right long sleeve beside skirt
+    orig[270:390, 115:245] = grey_skirt_rgb   # Original grey pleated skirt
+    orig[390:610, 140:220] = skin_rgb         # Original bare legs
+    orig[610:645, 140:220] = (248, 248, 248)  # Original white socks
+
+    orig_upper_mask = np.zeros((h, w), dtype=bool)
+    orig_upper_mask[120:270, 115:245] = True
+    orig_upper_mask[150:350, 82:112] = True
+    orig_upper_mask[150:350, 248:278] = True
+    skirt_mask = np.zeros((h, w), dtype=bool)
+    skirt_mask[270:390, 115:245] = True
+
+    # Output: white short-sleeve peplum + bare forearms + altered shorts + grey trouser strips & cuffs on legs/socks
+    out = orig.copy()
+    out[120:305, 110:250] = white_peplum_rgb  # New peplum hem overlaps top ~29% of skirt
+    out[220:350, 82:112] = skin_rgb           # New bare left forearm (old blue sleeve removed)
+    out[220:350, 248:278] = skin_rgb          # New bare right forearm
+    out[305:390, 115:245] = hallucinated_grey
+    out[390:640, 130:155] = hallucinated_grey  # Left grey trouser strip + cuff
+    out[390:640, 205:230] = hallucinated_grey  # Right grey trouser strip + cuff
+
+    new_top_mask = np.zeros((h, w), dtype=bool)
+    new_top_mask[120:305, 110:250] = True
+    pose = {"box": np.array([80.0, 60.0, 280.0, 660.0])}
+
+    restored_img, info = restore_preserved_region_pixels(
+        Image.fromarray(orig),
+        Image.fromarray(out),
+        skirt_mask,
+        new_top_mask,
+        "upper_body",
+        orig_upper_mask=orig_upper_mask,
+        pose=pose,
+    )
+    assert info["restored"] is True
+    arr = np.asarray(restored_img)
+    # 1. Original grey skirt restored cleanly below peplum hem
+    assert float(np.abs(arr[360, 180].astype(float) - np.array(grey_skirt_rgb)).mean()) < 5.0
+    # 2. Hallucinated grey trouser strips on bare legs & socks erased back to original pixels
+    assert float(np.abs(arr[500, 145].astype(float) - np.array(skin_rgb)).mean()) < 5.0
+    assert float(np.abs(arr[625, 145].astype(float) - np.array([248, 248, 248])).mean()) < 5.0
+    # 3. White peplum hem preserved
+    assert float(np.abs(arr[290, 180].astype(float) - np.array(white_peplum_rgb)).mean()) < 5.0
+    # 4. New bare forearms preserved (old blue long sleeves MUST NOT come back!)
+    assert float(np.abs(arr[310, 95].astype(float) - np.array(skin_rgb)).mean()) < 5.0
+    assert float(np.abs(arr[310, 260].astype(float) - np.array(skin_rgb)).mean()) < 5.0
+
 

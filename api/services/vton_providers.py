@@ -704,7 +704,7 @@ def render_genlook(
             p_desc = (
                 "Customer's existing lower-body garment worn as a separate bottom piece paired with the new top. "
                 "Strictly preserve its exact original color, pleats, fabric, silhouette, and length completely unchanged; "
-                "do NOT recolor it white or merge it with the top into a dress."
+                "do NOT recolor it white, turn a skirt into shorts or trousers, or merge it with the top into a dress."
             )
         else:
             p_title = f"Existing upper-body {preserved_label or 'top'}"

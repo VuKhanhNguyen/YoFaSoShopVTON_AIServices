@@ -189,7 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "genlookPreserveBottomLayerEnabled": settings.genlook_preserve_bottom_layer_enabled,
             "genlookBleedGuardEnabled": settings.genlook_bleed_guard_enabled,
             "genlookBleedDeltaE": settings.genlook_bleed_delta_e,
-            "bleedGuardVersion": 3,
+            "bleedGuardVersion": 4,
             "fashnFallbackReady": settings.has_fal_key(),
         }
 

@@ -328,6 +328,11 @@ class Pipeline:
                         if orig_preserved_mask is not None and "orig_preserved_mask" in bleed_params
                         else {}
                     ),
+                    **(
+                        {"orig_preserved_label": preserved_garment_label}
+                        if preserved_garment_label and "orig_preserved_label" in bleed_params
+                        else {}
+                    ),
                 }
                 bleed_raw = bleed_fn(person, output, payload["vtonCategory"], **bleed_kwargs)
                 if isinstance(bleed_raw, tuple) and len(bleed_raw) == 2:
@@ -341,7 +346,7 @@ class Pipeline:
                 if bleed.get("bleedDetected"):
                     pixel_restored = False
                     if (
-                        bleed.get("reason") == "preserved_region_color_bleed"
+                        bleed.get("reason") in ("preserved_region_color_bleed", "preserved_region_shape_changed", "lower_garment_extension")
                         and bleed_masks
                         and bleed_masks.get("origPreservedMask") is not None
                     ):
@@ -351,6 +356,11 @@ class Pipeline:
                             bleed_masks["origPreservedMask"],
                             bleed_masks.get("resultTargetMask"),
                             payload["vtonCategory"],
+                            orig_upper_mask=bleed_masks.get("origUpperMask"),
+                            result_preserved_mask=bleed_masks.get("resultPreservedMask"),
+                            result_dress_mask=bleed_masks.get("resultDressMask"),
+                            pose=bleed_masks.get("pose"),
+                            delta_e_threshold=float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
                         )
                         if restore_info.get("restored"):
                             output = restored_img
@@ -447,6 +457,11 @@ class Pipeline:
                                 bleed_masks["origPreservedMask"],
                                 bleed_masks.get("resultTargetMask"),
                                 payload["vtonCategory"],
+                                orig_upper_mask=bleed_masks.get("origUpperMask"),
+                                result_preserved_mask=bleed_masks.get("resultPreservedMask"),
+                                result_dress_mask=bleed_masks.get("resultDressMask"),
+                                pose=bleed_masks.get("pose"),
+                                delta_e_threshold=float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
                             )
                             if restore_info.get("restored"):
                                 output = restored_img
