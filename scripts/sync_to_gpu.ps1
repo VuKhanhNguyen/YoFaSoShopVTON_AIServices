@@ -104,6 +104,9 @@ function Sync-CodeFiles {
         Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Dang khoi dong lai API + GPU Worker bang start_vast.sh moi..." -ForegroundColor Cyan
         & ssh @sshKeyArgs -p $sshPort $remoteDest "bash '$remoteAppDir/scripts/start_vast.sh'"
         if ($LASTEXITCODE -ne 0) { throw "Khoi dong lai AI Service tren GPU that bai." }
+        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Dang kiem tra /internal/v1/config-check tren GPU..." -ForegroundColor Cyan
+        $verifyCmd = "sleep 3 && KEY=`$(grep ^AI_INTERNAL_API_KEY= '$remoteAppDir/.env' | cut -d= -f2-) && curl -sS -H `"X-Internal-API-Key: `$KEY`" http://127.0.0.1:8000/internal/v1/config-check && echo ''"
+        & ssh @sshKeyArgs -p $sshPort $remoteDest $verifyCmd
     } else {
         Write-Host "Da chep code. De nap code moi tren GPU, chay lai voi -Restart hoac SSH chay: bash $remoteAppDir/scripts/start_vast.sh" -ForegroundColor Yellow
     }

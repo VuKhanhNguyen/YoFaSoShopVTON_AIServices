@@ -11,7 +11,12 @@ from api.core.errors import ServiceError
 from api.core.store import Store
 from api.services.assets import Assets, person_rgb
 from api.services.routing import category_for, route
-from api.services.vision import VISION_LOCK, Vision, restore_preserved_region_pixels
+from api.services.vision import (
+    VISION_LOCK,
+    Vision,
+    measure_preserved_region_bleed,
+    restore_preserved_region_pixels,
+)
 from api.services.vton_providers import classify_outerwear_kind, render_fashn_v16, render_vton
 
 logger = logging.getLogger("yofaso.pipeline")
@@ -236,6 +241,27 @@ class Pipeline:
                 except Exception as exc:
                     logger.warning("Bỏ qua tách áo trong cho Genlook outerwear (%s): %s", outerwear_kind, exc)
 
+            preserved_garment_path = None
+            preserved_garment_color = ""
+            preserved_garment_label = ""
+            orig_preserved_mask = None
+            if (
+                self.settings.vton_provider == "genlook"
+                and not outerwear_kind
+                and payload["vtonCategory"] in ("upper_body", "lower_body")
+                and getattr(self.settings, "genlook_preserve_bottom_layer_enabled", True)
+            ):
+                try:
+                    preserved_info = self.vision.extract_person_preserved_garment(person, payload["vtonCategory"])
+                    if preserved_info is not None:
+                        preserved_garment_path = work / "preserved_garment.png"
+                        preserved_info["image"].convert("RGB").save(preserved_garment_path, "PNG")
+                        preserved_garment_color = str(preserved_info.get("colorName") or "")
+                        preserved_garment_label = str(preserved_info.get("label") or "")
+                        orig_preserved_mask = preserved_info.get("mask")
+                except Exception as exc:
+                    logger.warning("Bỏ qua tách vùng giữ nguyên cho Genlook (%s): %s", payload["vtonCategory"], exc)
+
             metadata = {
                 "sessionId": payload.get("sessionId"),
                 "has_cutout": cutout_mask is not None,
@@ -250,6 +276,15 @@ class Pipeline:
                 "garmentSubtype": payload.get("garmentSubtype"),
                 **({"referencePath": reference_path} if reference_path is not None else {}),
                 **({"innerTopPath": inner_top_path, "innerTopColor": inner_top_color} if inner_top_path is not None else {}),
+                **(
+                    {
+                        "preservedGarmentPath": preserved_garment_path,
+                        "preservedGarmentColor": preserved_garment_color,
+                        "preservedGarmentLabel": preserved_garment_label,
+                    }
+                    if preserved_garment_path is not None
+                    else {}
+                ),
             }
             output, provider_meta = render_vton(
                 person_path,
@@ -284,16 +319,23 @@ class Pipeline:
                 and payload["vtonCategory"] in ("upper_body", "lower_body")
             ):
                 bleed_fn = self.vision.check_preserved_region_bleed
-                supports_masks = "return_masks" in inspect.signature(bleed_fn).parameters
+                bleed_params = inspect.signature(bleed_fn).parameters
                 bleed_kwargs = {
                     "delta_e_threshold": float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
-                    **({"return_masks": True} if supports_masks else {}),
+                    **({"return_masks": True} if "return_masks" in bleed_params else {}),
+                    **(
+                        {"orig_preserved_mask": orig_preserved_mask}
+                        if orig_preserved_mask is not None and "orig_preserved_mask" in bleed_params
+                        else {}
+                    ),
                 }
                 bleed_raw = bleed_fn(person, output, payload["vtonCategory"], **bleed_kwargs)
                 if isinstance(bleed_raw, tuple) and len(bleed_raw) == 2:
                     bleed, bleed_masks = bleed_raw
                 else:
                     bleed, bleed_masks = bleed_raw, None
+                if bleed_masks is None and orig_preserved_mask is not None:
+                    bleed_masks = {"origPreservedMask": orig_preserved_mask, "resultTargetMask": None}
                 provider_meta["bleedGuard"] = bleed
 
                 if bleed.get("bleedDetected"):
@@ -338,7 +380,7 @@ class Pipeline:
                             )
                             try:
                                 fashn_meta_in = {**metadata, "segmentation_free": False}
-                                output, fallback_meta = render_fashn_v16(
+                                fashn_output, fallback_meta = render_fashn_v16(
                                     person_path,
                                     garment_path,
                                     payload["vtonCategory"],
@@ -346,13 +388,40 @@ class Pipeline:
                                     self.settings,
                                     progress_cb=None,
                                 )
+                                fashn_restored = False
+                                if bleed_masks and bleed_masks.get("origPreservedMask") is not None:
+                                    fashn_check = measure_preserved_region_bleed(
+                                        person,
+                                        fashn_output,
+                                        bleed_masks["origPreservedMask"],
+                                        None,
+                                        payload["vtonCategory"],
+                                        delta_e_threshold=float(getattr(self.settings, "genlook_bleed_delta_e", 16.0)),
+                                    )
+                                    if fashn_check.get("bleedDetected"):
+                                        fixed_fashn, fix_info = restore_preserved_region_pixels(
+                                            person,
+                                            fashn_output,
+                                            bleed_masks["origPreservedMask"],
+                                            None,
+                                            payload["vtonCategory"],
+                                        )
+                                        if fix_info.get("restored"):
+                                            fashn_output = fixed_fashn
+                                            fashn_restored = True
+                                output = fashn_output
                                 provider_meta = {
                                     **fallback_meta,
                                     "fallbackFrom": "genlook",
                                     "fallbackReason": bleed.get("reason"),
                                     "usedReferenceImage": provider_meta.get("usedReferenceImage", False),
                                     "usedInnerTopLayer": provider_meta.get("usedInnerTopLayer", False),
-                                    "bleedGuard": {**bleed, "fallbackApplied": True},
+                                    "usedPreservedGarmentLayer": provider_meta.get("usedPreservedGarmentLayer", False),
+                                    "bleedGuard": {
+                                        **bleed,
+                                        "fallbackApplied": True,
+                                        "pixelRestoreApplied": fashn_restored,
+                                    },
                                 }
                             except Exception as exc:
                                 logger.warning("FASHN fallback sau bleed thất bại: %s", exc)
@@ -385,19 +454,35 @@ class Pipeline:
                                 bleed["restoredPixels"] = restore_info.get("restoredPixels")
 
                 logger.info(
-                    "Genlook post-check session=%s category=%s usedRef=%s usedInnerTop=%s bleed=%s reason=%s deltaE=%s ratio=%s pixels=%s pixelRestored=%s falReady=%s",
+                    "Genlook post-check session=%s category=%s usedRef=%s usedInnerTop=%s usedPreservedLayer=%s bleed=%s reason=%s deltaE=%s ratio=%s pixels=%s pixelRestored=%s falReady=%s",
                     payload.get("sessionId"),
                     payload["vtonCategory"],
                     provider_meta.get("usedReferenceImage", False),
                     provider_meta.get("usedInnerTopLayer", False),
+                    provider_meta.get("usedPreservedGarmentLayer", False),
                     bleed.get("bleedDetected"),
                     bleed.get("reason"),
                     bleed.get("medianDeltaE"),
                     bleed.get("changedRatio"),
                     bleed.get("evalPixels"),
-                    bleed.get("pixelRestoreApplied", False),
+                    provider_meta.get("bleedGuard", {}).get("pixelRestoreApplied", False),
                     self.settings.has_fal_key(),
                 )
+            bleed_summary = provider_meta.get("bleedGuard") or {}
+            logger.info(
+                "VTON tryon done session=%s provider=%s category=%s usedRef=%s usedInnerTop=%s usedPreservedLayer=%s bleed=%s reason=%s deltaE=%s pixelRestored=%s falReady=%s",
+                payload.get("sessionId"),
+                provider_meta.get("provider"),
+                payload["vtonCategory"],
+                provider_meta.get("usedReferenceImage", False),
+                provider_meta.get("usedInnerTopLayer", False),
+                provider_meta.get("usedPreservedGarmentLayer", False),
+                bleed_summary.get("bleedDetected"),
+                bleed_summary.get("reason"),
+                bleed_summary.get("medianDeltaE"),
+                bleed_summary.get("pixelRestoreApplied", False),
+                self.settings.has_fal_key(),
+            )
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

@@ -662,6 +662,13 @@ def render_genlook(
     raw_inner_path = metadata.get("innerTopPath") if outerwear_kind else None
     inner_path = Path(raw_inner_path) if raw_inner_path else None
     has_inner_top = bool(inner_path and inner_path.is_file())
+    raw_preserved_path = (
+        metadata.get("preservedGarmentPath")
+        if (not has_inner_top and vton_category in ("upper_body", "lower_body"))
+        else None
+    )
+    preserved_path = Path(raw_preserved_path) if raw_preserved_path else None
+    has_preserved_layer = bool(preserved_path and preserved_path.is_file())
     title, description = _build_genlook_product(vton_category, metadata, has_reference_image=has_ref)
     outer_product = {
         "title": title,
@@ -671,6 +678,7 @@ def render_genlook(
     products_payload = [outer_product]
     sync_files = dict(upload_files)
     used_inner_top = False
+    used_preserved_layer = False
     if has_inner_top and inner_path is not None:
         inner_color = str(metadata.get("innerTopColor") or "").strip()
         inner_desc = (
@@ -688,6 +696,33 @@ def render_genlook(
         products_payload = [inner_product, outer_product]
         sync_files = {"inner_top": _prepare_genlook_upload(inner_path, "inner_top"), **upload_files}
         used_inner_top = True
+    elif has_preserved_layer and preserved_path is not None:
+        preserved_color = str(metadata.get("preservedGarmentColor") or "").strip()
+        preserved_label = _translate_catalog_token(metadata.get("preservedGarmentLabel"))
+        if vton_category == "upper_body":
+            p_title = f"Existing lower-body {preserved_label or 'skirt or trousers'}"
+            p_desc = (
+                "Customer's existing lower-body garment worn as a separate bottom piece paired with the new top. "
+                "Strictly preserve its exact original color, pleats, fabric, silhouette, and length completely unchanged; "
+                "do NOT recolor it white or merge it with the top into a dress."
+            )
+        else:
+            p_title = f"Existing upper-body {preserved_label or 'top'}"
+            p_desc = (
+                "Customer's existing upper-body shirt/top kept completely unchanged in its exact original color, "
+                "neckline, sleeves, and fabric paired with the new bottom."
+            )
+        if preserved_color:
+            p_desc = f"{p_desc} Color: {preserved_color}."
+        preserved_product = {
+            "title": p_title,
+            "description": p_desc,
+            "images": [{"source": {"fileKey": "preserved_garment"}}],
+        }
+        # Đặt món giữ nguyên ở vị trí 0, món thử mới ở vị trí 1 để gấu áo peplum/cạp cao phủ tự nhiên bên ngoài
+        products_payload = [preserved_product, outer_product]
+        sync_files = {"preserved_garment": _prepare_genlook_upload(preserved_path, "preserved_garment"), **upload_files}
+        used_preserved_layer = True
     timeout_s = float(settings.genlook_timeout_seconds)
 
     try:
@@ -740,15 +775,18 @@ def render_genlook(
                 )
             sync_body = _safe_json(sync_resp)
             # Nếu Genlook từ chối payload 2-product (400 / VALIDATION_FAILED), tự fallback 1 lần về 1-product
-            if used_inner_top and (
+            if (used_inner_top or used_preserved_layer) and (
                 sync_resp.status_code == 400
                 or (isinstance(sync_body, dict) and str(sync_body.get("code") or "").upper() == "VALIDATION_FAILED")
             ):
                 LOGGER.warning(
-                    "Genlook 2-product outerwear layering rejected (status=%s); retrying single-product.",
+                    "Genlook 2-product layering rejected (status=%s inner=%s preserved=%s); retrying single-product.",
                     sync_resp.status_code,
+                    used_inner_top,
+                    used_preserved_layer,
                 )
                 used_inner_top = False
+                used_preserved_layer = False
                 request_body["products"] = [outer_product]
                 fallback_headers = dict(headers)
                 if metadata.get("sessionId"):
@@ -811,6 +849,7 @@ def render_genlook(
         "resolution": settings.genlook_resolution,
         "usedReferenceImage": has_ref,
         "usedInnerTopLayer": used_inner_top,
+        "usedPreservedGarmentLayer": used_preserved_layer,
     }
     if outerwear_kind:
         provider_meta["outerwearKind"] = outerwear_kind

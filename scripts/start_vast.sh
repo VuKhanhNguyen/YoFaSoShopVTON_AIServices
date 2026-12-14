@@ -63,6 +63,7 @@ GENLOOK_WATERMARK=${GENLOOK_WATERMARK:-false}
 GENLOOK_AI_LABEL=${GENLOOK_AI_LABEL:-false}
 GENLOOK_USE_REFERENCE_IMAGE=${GENLOOK_USE_REFERENCE_IMAGE:-true}
 GENLOOK_OUTERWEAR_LAYER_ENABLED=${GENLOOK_OUTERWEAR_LAYER_ENABLED:-true}
+GENLOOK_PRESERVE_BOTTOM_LAYER_ENABLED=${GENLOOK_PRESERVE_BOTTOM_LAYER_ENABLED:-true}
 GENLOOK_BLEED_GUARD_ENABLED=${GENLOOK_BLEED_GUARD_ENABLED:-true}
 GENLOOK_BLEED_DELTA_E=${GENLOOK_BLEED_DELTA_E:-16.0}
 HF_TOKEN=${HF_TOKEN:-}
@@ -98,6 +99,7 @@ for _ in 1 2 3 4 5; do
   pgrep -f "workers\.runner|uvicorn api\.main:app" >/dev/null 2>&1 || break
   sleep 1
 done
+pkill -KILL -f "uvicorn api\.main:app" 2>/dev/null || true
 pkill -KILL -f "workers\.runner" 2>/dev/null || true
 pkill -KILL -f "multiprocessing\.spawn" 2>/dev/null || true
 tmux new-session -d -s yofaso -n api \

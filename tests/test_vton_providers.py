@@ -490,7 +490,9 @@ def test_genlook_202_polling_errors_and_health_ready(settings, tmp_path):
         assert cfg.status_code == 200 and cfg.json()["vtonReady"] is True and cfg.json()["genlookCrop"] is False
         assert cfg.json()["genlookUseReferenceImage"] is True
         assert cfg.json()["genlookOuterwearLayerEnabled"] is True
+        assert cfg.json()["genlookPreserveBottomLayerEnabled"] is True
         assert cfg.json()["genlookBleedGuardEnabled"] is True
+        assert cfg.json()["bleedGuardVersion"] == 3
         assert cfg.json()["fashnFallbackReady"] is False
         assert "gk_poll_secret" not in cfg.text
 
@@ -732,6 +734,127 @@ def test_genlook_layer_mode_metadata_and_multi_product_outerwear_fallback(settin
     assert meta_dress["layerMode"] == "replace"
     assert meta_dress["usedInnerTopLayer"] is False
     assert "outerwearKind" not in meta_dress
+
+
+def test_genlook_preserves_existing_bottom_via_two_product_and_falls_back_on_400(settings, tmp_path):
+    """Áo peplum/sơ mi gửi 2-product [preserved_garment (váy xám gốc), target_top] và tự fallback 1-product khi Genlook trả 400."""
+    import json
+
+    import httpx
+
+    settings.vton_provider = "genlook"
+    settings.genlook_api_key = SecretStr("gk_preserve_test")
+    person_p = tmp_path / "person.png"
+    garment_p = tmp_path / "garment.png"
+    skirt_p = tmp_path / "preserved_garment.png"
+    Image.new("RGB", (256, 384), "white").save(person_p)
+    Image.new("RGB", (256, 384), (244, 240, 232)).save(garment_p)
+    Image.new("RGB", (256, 384), (72, 74, 78)).save(skirt_p)
+
+    sent_calls = []
+
+    class _Resp:
+        def __init__(self, payload, status_code=200):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, **kwargs):
+            if url.endswith("/images/upload"):
+                return _Resp({"imageId": "ephemeral/p_skirt"})
+            body = json.loads(kwargs["data"]["data"])
+            sent_calls.append((body, sorted((kwargs.get("files") or {}).keys()), dict(kwargs.get("headers") or {})))
+            if len(body["products"]) == 2 and kwargs["headers"].get("Idempotency-Key") == "TD_PRESERVE_400":
+                return _Resp({"code": "VALIDATION_FAILED", "message": "single only"}, status_code=400)
+            return _Resp({"generationId": "gen_pres_1", "status": "COMPLETED", "resultImageUrl": "https://storage.googleapis.com/g/ok.png"})
+
+    with (
+        patch.object(httpx, "Client", _Client),
+        patch("api.services.vton_providers._download_result_image", return_value=Image.new("RGB", (800, 1050), "white")),
+    ):
+        _, meta_ok = render_vton(
+            person_p,
+            garment_p,
+            "upper_body",
+            {
+                "sessionId": "TD_PRESERVE_OK",
+                "productName": "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ",
+                "garmentSubtype": "short_sleeved_shirt",
+                "preservedGarmentPath": skirt_p,
+                "preservedGarmentColor": "xám",
+                "preservedGarmentLabel": "skirt",
+            },
+            settings,
+        )
+        _, meta_400 = render_vton(
+            person_p,
+            garment_p,
+            "upper_body",
+            {
+                "sessionId": "TD_PRESERVE_400",
+                "productName": "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ",
+                "garmentSubtype": "short_sleeved_shirt",
+                "preservedGarmentPath": skirt_p,
+                "preservedGarmentLabel": "skirt",
+            },
+            settings,
+        )
+
+    assert meta_ok["usedPreservedGarmentLayer"] is True
+    ok_body, ok_files, _ = sent_calls[0]
+    assert len(ok_body["products"]) == 2
+    assert ok_body["products"][0]["images"] == [{"source": {"fileKey": "preserved_garment"}}]
+    assert "skirt" in ok_body["products"][0]["title"].lower()
+    assert "xám" in ok_body["products"][0]["description"]
+    assert ok_body["products"][1]["title"] == "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ"
+    assert ok_files == ["preserved_garment", "product"]
+
+    assert meta_400["usedPreservedGarmentLayer"] is False
+    retry_body, retry_files, retry_headers = sent_calls[2]
+    assert len(retry_body["products"]) == 1
+    assert retry_files == ["product"]
+    assert retry_headers["Idempotency-Key"] == "TD_PRESERVE_400-single"
+
+
+def test_split_two_piece_from_dress_mask_recovers_contrasting_skirt_without_splitting_solid_dress():
+    """Tách chính xác áo trắng + chân váy xám đậm khi DeepFashion2 gom thành dress, nhưng không tách nhầm đầm liền 1 màu."""
+    from api.services.vision import split_two_piece_from_dress_mask
+
+    h, w = 500, 320
+    two_piece = np.full((h, w, 3), (240, 240, 240), dtype=np.uint8)
+    two_piece[120:260, 100:220] = (238, 238, 235)  # Áo thun trắng
+    two_piece[260:400, 85:235] = (74, 76, 80)      # Chân váy xám than
+    dress_mask = np.zeros((h, w), dtype=bool)
+    dress_mask[120:260, 100:220] = True
+    dress_mask[260:400, 85:235] = True
+
+    split = split_two_piece_from_dress_mask(Image.fromarray(two_piece), dress_mask)
+    assert split is not None
+    top_m, bot_m = split
+    true_skirt = np.zeros((h, w), dtype=bool)
+    true_skirt[260:400, 85:235] = True
+    iou = float((bot_m & true_skirt).sum()) / float((bot_m | true_skirt).sum())
+    assert iou > 0.95
+    assert int(top_m.sum()) > 10000
+
+    # Đầm liền 1 màu (có độ sáng chuyển nhẹ) -> tuyệt đối không tách nhầm!
+    solid_dress = np.full((h, w, 3), (240, 240, 240), dtype=np.uint8)
+    solid_dress[120:260, 100:220] = (180, 95, 110)
+    solid_dress[260:400, 85:235] = (172, 90, 106)
+    assert split_two_piece_from_dress_mask(Image.fromarray(solid_dress), dress_mask) is None
 
 
 def test_genlook_region_preservation_prompt_and_waist_mapping():
@@ -1182,4 +1305,49 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
     assert result3["provider"]["usedInnerTopLayer"] is True
     assert result3["provider"]["outerwearGuard"]["restored"] is True
     assert guard_called == [True]
+
+    # Case 4: Non-outerwear SP00000019 -> tách preservedGarmentPath (váy xám đậm), gửi Genlook 2-product,
+    # và kể cả khi Genlook trả dress_hallucination mà không có FAL_KEY vẫn tự phục hồi pixel váy xám gốc!
+    settings.fal_key = None
+    bleed_mode["reason"] = "dress_hallucination"
+    received_orig_mask = []
+    monkeypatch.setattr(
+        pipeline.vision,
+        "extract_person_preserved_garment",
+        lambda img, cat: {
+            "image": Image.new("RGB", (240, 320), (74, 76, 80)),
+            "mask": skirt_mask,
+            "label": "skirt",
+            "colorName": "xám",
+            "category": "lower_body",
+        },
+    )
+
+    def fake_bleed_with_mask(person, out, cat, delta_e_threshold=16.0, return_masks=False, orig_preserved_mask=None):
+        received_orig_mask.append(orig_preserved_mask is not None)
+        res = {
+            "bleedDetected": True,
+            "reason": "dress_hallucination",
+            "medianDeltaE": 58.9,
+            "changedRatio": 1.0,
+            "evalPixels": 20000,
+        }
+        masks = {"origPreservedMask": orig_preserved_mask, "resultTargetMask": peplum_mask}
+        return (res, masks) if return_masks else res
+
+    monkeypatch.setattr(pipeline.vision, "check_preserved_region_bleed", fake_bleed_with_mask)
+    job4 = pipeline.store.submit(
+        "TRY_ON",
+        "TD_PEPLUM_PRESERVE_04",
+        {**payload, "sessionId": "TD_PEPLUM_PRESERVE_04"},
+        [person_asset["assetId"], garment_asset["assetId"], ref_asset["assetId"]],
+        "real",
+        20,
+    )
+    result4 = pipeline.run(job4)
+    assert genlook_calls[-1].get("preservedGarmentPath") is not None
+    assert genlook_calls[-1].get("preservedGarmentColor") == "xám"
+    assert genlook_calls[-1].get("preservedGarmentLabel") == "skirt"
+    assert received_orig_mask == [True]
+    assert result4["provider"]["bleedGuard"]["pixelRestoreApplied"] is True
 
