@@ -48,10 +48,9 @@ AI_MODE=${AI_MODE:-real}
 EMBEDDED_WORKER=${EMBEDDED_WORKER:-false}
 EXPOSE_DOCS=${EXPOSE_DOCS:-true}
 AI_INTERNAL_API_KEY=${AI_INTERNAL_API_KEY}
-VTON_PROVIDER=${VTON_PROVIDER:-fashn_v16}
+VTON_PROVIDER=${VTON_PROVIDER:-genlook}
 FAL_KEY=${FAL_KEY:-}
 FASHN_ENDPOINT=${FASHN_ENDPOINT:-fal-ai/fashn/tryon/v1.6}
-KLING_ENDPOINT=${KLING_ENDPOINT:-fal-ai/kling-image/o1}
 FASHN_MODE=${FASHN_MODE:-quality}
 FASHN_GARMENT_PHOTO_TYPE=${FASHN_GARMENT_PHOTO_TYPE:-auto}
 FASHN_MODERATION_LEVEL=${FASHN_MODERATION_LEVEL:-permissive}
@@ -63,6 +62,8 @@ GENLOOK_RESOLUTION=${GENLOOK_RESOLUTION:-default}
 GENLOOK_WATERMARK=${GENLOOK_WATERMARK:-false}
 GENLOOK_AI_LABEL=${GENLOOK_AI_LABEL:-false}
 GENLOOK_USE_REFERENCE_IMAGE=${GENLOOK_USE_REFERENCE_IMAGE:-true}
+GENLOOK_OUTERWEAR_LAYER_ENABLED=${GENLOOK_OUTERWEAR_LAYER_ENABLED:-true}
+GENLOOK_PRESERVE_BOTTOM_LAYER_ENABLED=${GENLOOK_PRESERVE_BOTTOM_LAYER_ENABLED:-true}
 GENLOOK_BLEED_GUARD_ENABLED=${GENLOOK_BLEED_GUARD_ENABLED:-true}
 GENLOOK_BLEED_DELTA_E=${GENLOOK_BLEED_DELTA_E:-16.0}
 HF_TOKEN=${HF_TOKEN:-}
@@ -91,8 +92,16 @@ LISTEN_HOST="${AI_LISTEN_HOST:-127.0.0.1}"
 LISTEN_PORT="${AI_LISTEN_PORT:-8000}"
 
 tmux kill-session -t yofaso 2>/dev/null || true
+pkill -TERM -f "uvicorn api\.main:app" 2>/dev/null || true
 pkill -TERM -f "workers\.runner" 2>/dev/null || true
-sleep 1
+pkill -TERM -f "multiprocessing\.spawn" 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+  pgrep -f "workers\.runner|uvicorn api\.main:app" >/dev/null 2>&1 || break
+  sleep 1
+done
+pkill -KILL -f "uvicorn api\.main:app" 2>/dev/null || true
+pkill -KILL -f "workers\.runner" 2>/dev/null || true
+pkill -KILL -f "multiprocessing\.spawn" 2>/dev/null || true
 tmux new-session -d -s yofaso -n api \
   "cd $APP_DIR && $PYTHON_BIN -m uvicorn api.main:app --host $LISTEN_HOST --port $LISTEN_PORT --workers 1 2>&1 | tee -a /workspace/ai-api.log"
 tmux new-window -t yofaso -n worker \

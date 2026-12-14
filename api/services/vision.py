@@ -1,5 +1,6 @@
 """Adapter YOLO lazy-load; API mock không cần torch/ultralytics để khởi động."""
 import logging
+import math
 import threading
 
 from api.core.errors import ServiceError
@@ -514,6 +515,168 @@ class Vision:
             LOGGER.debug("crop_reference_for_category skipped: %s", exc)
             return None
 
+    def extract_person_inner_top(self, person_image) -> dict | None:
+        """Tách áo trong hiện tại của khách (thun/sơ mi) để gửi làm lớp nền khi Genlook thử vest/gile/cardigan."""
+        if self.settings.ai_mode == "mock":
+            return None
+        inner_labels = {"short_sleeved_shirt", "long_sleeved_shirt", "vest", "sling"}
+        outwear_labels = {"short_sleeved_outwear", "long_sleeved_outwear"}
+        try:
+            rgb = person_image.convert("RGB")
+            with VISION_LOCK:
+                self.load()
+                p = self.primitives
+                cands = p.fashion_candidates(rgb)
+                if not cands:
+                    return None
+                inner_cand = p.choose_primary_garment([c for c in cands if c["label"] in inner_labels])
+                if inner_cand is None or float(inner_cand.get("confidence", 0.0)) < 0.30:
+                    return None
+                inner_mask = p.detection_mask(inner_cand, rgb.size, image=rgb, refine_background=False)
+                outwear_cand = p.choose_primary_garment([c for c in cands if c["label"] in outwear_labels])
+                if outwear_cand is not None and float(outwear_cand.get("confidence", 0.0)) >= float(inner_cand["confidence"]):
+                    ow_mask = p.detection_mask(outwear_cand, rgb.size, image=rgb, refine_background=False)
+                    if float((ow_mask & inner_mask).sum()) / max(1.0, float(inner_mask.sum())) >= 0.55:
+                        return None
+                dress_cand = p.choose_primary_garment([c for c in cands if category_for(c["label"]) == "dress"])
+                if dress_cand is not None and float(dress_cand.get("confidence", 0.0)) >= 0.45:
+                    d_mask = p.detection_mask(dress_cand, rgb.size, image=rgb, refine_background=False)
+                    if (
+                        float((d_mask & inner_mask).sum()) / max(1.0, float(inner_mask.sum())) >= 0.60
+                        and float(dress_cand["confidence"]) > float(inner_cand["confidence"])
+                        and not _is_distinct_two_piece(rgb, inner_mask, cands, "lower_body", p, dress_mask=d_mask)
+                    ):
+                        return None
+                if getattr(self.settings, "enable_sam2", True) and inner_cand.get("box") is not None:
+                    refined = self.refine_garment_mask_sam(rgb, inner_cand.get("box"), initial_mask=inner_mask)
+                    if refined is not None:
+                        inner_mask = refined
+                color_name = ""
+                try:
+                    colors = p.extract_base_colors(rgb, inner_mask, inner_cand["label"])
+                    if colors:
+                        color_name = str(colors[0].get("name") or "").strip()
+                except Exception:
+                    color_name = ""
+            cutout = extract_inner_top_with_mask(rgb, inner_mask)
+            if cutout is None:
+                return None
+            return {
+                "image": cutout,
+                "mask": inner_mask,
+                "label": inner_cand["label"],
+                "colorName": color_name,
+            }
+        except Exception as exc:
+            LOGGER.debug("extract_person_inner_top skipped: %s", exc)
+            return None
+
+    def guard_outerwear_inner_top(self, person_image, output_image, *, orig_upper_mask=None) -> tuple:
+        """Hậu kiểm & phục hồi áo trong gốc nếu Genlook lột mất áo thun/sơ mi tạo rãnh chữ V lộ ngực trần."""
+        if self.settings.ai_mode == "mock":
+            return output_image, {"bareChestDetected": False, "reason": "mock"}
+        try:
+            person_rgb = person_image.convert("RGB")
+            output_rgb = output_image.convert("RGB")
+            with VISION_LOCK:
+                self.load()
+                p = self.primitives
+                pose = p.best_pose(person_rgb)
+                if pose is None:
+                    return output_image, {"bareChestDetected": False, "reason": "no_pose"}
+                upper_mask = orig_upper_mask
+                if upper_mask is None:
+                    cands = p.fashion_candidates(person_rgb)
+                    upper_cand = p.choose_primary_garment(
+                        [c for c in cands if c["label"] in {"short_sleeved_shirt", "long_sleeved_shirt", "vest", "sling"}]
+                    )
+                    if upper_cand is None or float(upper_cand.get("confidence", 0.0)) < 0.30:
+                        return output_image, {"bareChestDetected": False, "reason": "no_inner_top"}
+                    upper_mask = p.detection_mask(upper_cand, person_rgb.size, image=person_rgb, refine_background=False)
+            return detect_and_restore_bare_chest_vneck(person_rgb, output_rgb, upper_mask, pose)
+        except Exception as exc:
+            LOGGER.warning("guard_outerwear_inner_top skipped: %s", exc)
+            return output_image, {"bareChestDetected": False, "reason": "check_error"}
+
+    def extract_person_preserved_garment(self, person_image, vton_category: str) -> dict | None:
+        """Tách món đồ cần giữ nguyên của khách (chân váy/quần khi thử áo, hoặc áo khi thử quần/váy) để khóa 2-product Genlook."""
+        if self.settings.ai_mode == "mock" or vton_category not in ("upper_body", "lower_body"):
+            return None
+        preserved_category = "lower_body" if vton_category == "upper_body" else "upper_body"
+        try:
+            rgb = person_image.convert("RGB")
+            with VISION_LOCK:
+                self.load()
+                p = self.primitives
+                cands = p.fashion_candidates(rgb, confidence=0.15)
+                if not cands:
+                    return None
+                pose = p.best_pose(rgb)
+                orig_preserved, candidate_mask = _choose_person_category_garment(
+                    rgb, cands, preserved_category, p, pose=pose, min_conf=0.20
+                )
+                orig_dress = p.choose_primary_garment(
+                    [c for c in cands if category_for(c["label"]) == "dress"]
+                )
+                dress_mask = (
+                    p.detection_mask(orig_dress, rgb.size, image=rgb, refine_background=False)
+                    if orig_dress is not None and float(orig_dress.get("confidence", 0.0)) >= 0.35
+                    else None
+                )
+
+                preserved_mask = None
+                label = "skirt" if preserved_category == "lower_body" else "short_sleeved_shirt"
+                bbox = None
+                if orig_preserved is not None and candidate_mask is not None:
+                    is_one_piece_dress = False
+                    if dress_mask is not None and float(orig_dress.get("confidence", 0.0)) >= 0.45:
+                        overlap = float((dress_mask & candidate_mask).sum()) / max(1.0, float(candidate_mask.sum()))
+                        if (
+                            overlap >= 0.60
+                            and float(orig_dress["confidence"]) > float(orig_preserved["confidence"])
+                            and not _is_distinct_two_piece(
+                                rgb, candidate_mask, cands, vton_category, p, dress_mask=dress_mask, pose=pose
+                            )
+                        ):
+                            is_one_piece_dress = True
+                    if not is_one_piece_dress:
+                        preserved_mask = candidate_mask
+                        label = str(orig_preserved.get("label") or label)
+                        bbox = orig_preserved.get("box")
+                elif dress_mask is not None:
+                    # Fallback cho ảnh selfie gương: DeepFashion2 gom áo + chân váy tách màu thành 1 mask dress
+                    split = split_two_piece_from_dress_mask(rgb, dress_mask)
+                    if split is not None:
+                        top_m, bot_m = split
+                        preserved_mask = bot_m if preserved_category == "lower_body" else top_m
+
+                if preserved_mask is None:
+                    return None
+                if getattr(self.settings, "enable_sam2", True) and bbox is not None:
+                    refined = self.refine_garment_mask_sam(rgb, bbox, initial_mask=preserved_mask)
+                    if refined is not None:
+                        preserved_mask = refined
+                color_name = ""
+                try:
+                    colors = p.extract_base_colors(rgb, preserved_mask, label)
+                    if colors:
+                        color_name = str(colors[0].get("name") or "").strip()
+                except Exception:
+                    color_name = ""
+            cutout = extract_inner_top_with_mask(rgb, preserved_mask, min_area_ratio=0.008)
+            if cutout is None:
+                return None
+            return {
+                "image": cutout,
+                "mask": preserved_mask,
+                "label": label,
+                "colorName": color_name,
+                "category": preserved_category,
+            }
+        except Exception as exc:
+            LOGGER.debug("extract_person_preserved_garment skipped: %s", exc)
+            return None
+
     def check_preserved_region_bleed(
         self,
         person_image,
@@ -521,14 +684,22 @@ class Vision:
         vton_category: str,
         *,
         delta_e_threshold: float = 16.0,
-    ) -> dict:
+        return_masks: bool = False,
+        orig_preserved_mask=None,
+        orig_preserved_label: str | None = None,
+    ):
         """Hậu kiểm vùng không thay đổi (chân váy/quần khi thử áo, hoặc áo khi thử quần/váy) để phát hiện Genlook bị bleed màu."""
+        def _pack(res: dict, masks: dict | None = None):
+            return (res, masks) if return_masks else res
+
         if vton_category not in ("upper_body", "lower_body"):
-            return {"bleedDetected": False, "reason": "category_not_applicable"}
+            return _pack({"bleedDetected": False, "reason": "category_not_applicable"})
         if self.settings.ai_mode == "mock":
-            return {"bleedDetected": False, "reason": "mock"}
+            return _pack({"bleedDetected": False, "reason": "mock"})
         preserved_category = "lower_body" if vton_category == "upper_body" else "upper_body"
         try:
+            import numpy as np
+
             person_rgb = person_image.convert("RGB")
             output_rgb = output_image.convert("RGB")
             if output_rgb.size != person_rgb.size:
@@ -538,30 +709,66 @@ class Vision:
             with VISION_LOCK:
                 self.load()
                 p = self.primitives
-                person_cands = p.fashion_candidates(person_rgb)
-                orig_preserved = p.choose_primary_garment(
-                    [c for c in person_cands if category_for(c["label"]) == preserved_category]
+                pose = p.best_pose(person_rgb)
+                resolved_orig_mask = orig_preserved_mask
+                resolved_orig_label = orig_preserved_label
+                orig_upper_mask = None
+                person_cands = (
+                    p.fashion_candidates(person_rgb, confidence=0.15)
+                    if (resolved_orig_mask is None or vton_category == "upper_body")
+                    else []
                 )
-                if orig_preserved is None or float(orig_preserved.get("confidence", 0.0)) < 0.30:
-                    return {"bleedDetected": False, "reason": "no_preserved_region"}
-
-                orig_preserved_mask = p.detection_mask(orig_preserved, person_rgb.size, image=person_rgb, refine_background=False)
-                orig_dress = p.choose_primary_garment(
-                    [c for c in person_cands if category_for(c["label"]) == "dress"]
-                )
-                if orig_dress is not None and float(orig_dress.get("confidence", 0.0)) >= 0.45:
-                    dress_mask = p.detection_mask(orig_dress, person_rgb.size, image=person_rgb, refine_background=False)
-                    overlap = float((dress_mask & orig_preserved_mask).sum()) / max(1.0, float(orig_preserved_mask.sum()))
-                    if overlap >= 0.60 and float(orig_dress["confidence"]) > float(orig_preserved["confidence"]):
-                        return {"bleedDetected": False, "reason": "person_wearing_dress"}
+                if vton_category == "upper_body" and person_cands:
+                    upper_masks = [
+                        np.asarray(
+                            p.detection_mask(c, person_rgb.size, image=person_rgb, refine_background=False),
+                            dtype=bool,
+                        )
+                        for c in person_cands
+                        if category_for(c["label"]) == "upper_body" and float(c.get("confidence", 0.0)) >= 0.25
+                    ]
+                    if upper_masks:
+                        orig_upper_mask = np.logical_or.reduce(upper_masks)
+                if resolved_orig_mask is None:
+                    orig_preserved, resolved_orig_mask = _choose_person_category_garment(
+                        person_rgb, person_cands, preserved_category, p, pose=pose, min_conf=0.20
+                    )
+                    orig_dress = p.choose_primary_garment(
+                        [c for c in person_cands if category_for(c["label"]) == "dress"]
+                    )
+                    dress_mask = (
+                        p.detection_mask(orig_dress, person_rgb.size, image=person_rgb, refine_background=False)
+                        if orig_dress is not None and float(orig_dress.get("confidence", 0.0)) >= 0.35
+                        else None
+                    )
+                    if orig_preserved is not None and resolved_orig_mask is not None:
+                        resolved_orig_label = str(orig_preserved.get("label") or "") or resolved_orig_label
+                        if dress_mask is not None and float(orig_dress.get("confidence", 0.0)) >= 0.45:
+                            overlap = float((dress_mask & resolved_orig_mask).sum()) / max(1.0, float(resolved_orig_mask.sum()))
+                            if (
+                                overlap >= 0.60
+                                and float(orig_dress["confidence"]) > float(orig_preserved["confidence"])
+                                and not _is_distinct_two_piece(
+                                    person_rgb, resolved_orig_mask, person_cands, vton_category, p, dress_mask=dress_mask, pose=pose
+                                )
+                            ):
+                                return _pack({"bleedDetected": False, "reason": "person_wearing_dress"})
+                    elif dress_mask is not None:
+                        split = split_two_piece_from_dress_mask(person_rgb, dress_mask)
+                        if split is not None:
+                            top_m, bot_m = split
+                            resolved_orig_mask = bot_m if preserved_category == "lower_body" else top_m
+                    if resolved_orig_mask is None:
+                        return _pack({"bleedDetected": False, "reason": "no_preserved_region"})
 
                 out_cands = p.fashion_candidates(output_rgb)
                 out_target = p.choose_primary_garment(
                     [c for c in out_cands if category_for(c["label"]) == vton_category]
                 )
-                out_preserved = p.choose_primary_garment(
-                    [c for c in out_cands if category_for(c["label"]) == preserved_category]
+                out_preserved, result_preserved_mask = _choose_person_category_garment(
+                    output_rgb, out_cands, preserved_category, p, pose=pose, min_conf=0.20
                 )
+                result_preserved_label = str(out_preserved.get("label") or "") if out_preserved is not None else None
                 out_dress = p.choose_primary_garment(
                     [c for c in out_cands if category_for(c["label"]) == "dress"]
                 )
@@ -570,30 +777,40 @@ class Vision:
                     if out_target is not None
                     else None
                 )
-                result_preserved_mask = (
-                    p.detection_mask(out_preserved, person_rgb.size, image=output_rgb, refine_background=False)
-                    if out_preserved is not None
-                    else None
-                )
                 result_dress_mask = (
                     p.detection_mask(out_dress, person_rgb.size, image=output_rgb, refine_background=False)
                     if out_dress is not None
                     else None
                 )
 
-            return measure_preserved_region_bleed(
+            res = measure_preserved_region_bleed(
                 person_rgb,
                 output_rgb,
-                orig_preserved_mask,
+                resolved_orig_mask,
                 result_target_mask,
                 vton_category,
                 result_dress_mask=result_dress_mask,
                 result_preserved_mask=result_preserved_mask,
                 delta_e_threshold=delta_e_threshold,
+                orig_preserved_label=resolved_orig_label,
+                result_preserved_label=result_preserved_label,
+                orig_upper_mask=orig_upper_mask,
+                pose=pose,
+            )
+            return _pack(
+                res,
+                {
+                    "origPreservedMask": resolved_orig_mask,
+                    "resultTargetMask": result_target_mask,
+                    "origUpperMask": orig_upper_mask,
+                    "resultPreservedMask": result_preserved_mask,
+                    "resultDressMask": result_dress_mask,
+                    "pose": pose,
+                },
             )
         except Exception as exc:
             LOGGER.warning("check_preserved_region_bleed skipped: %s", exc)
-            return {"bleedDetected": False, "reason": "check_error"}
+            return _pack({"bleedDetected": False, "reason": "check_error"})
 
 
 def crop_reference_with_masks(
@@ -619,7 +836,7 @@ def crop_reference_with_masks(
     pad_x = max(12, int(round(0.14 * bw)))
     if vton_category == "upper_body":
         pad_top = max(12, int(round(0.12 * bh)))
-        pad_bottom = max(8, int(round(0.06 * bh)))
+        pad_bottom = max(4, int(round(0.03 * bh)))
     elif vton_category == "lower_body":
         pad_top = max(8, int(round(0.06 * bh)))
         pad_bottom = max(12, int(round(0.10 * bh)))
@@ -639,8 +856,606 @@ def crop_reference_with_masks(
         o_mask = np.asarray(opposite_mask, dtype=bool)
         if o_mask.shape == (h, w) and o_mask.any():
             erase = o_mask & (~t_mask)
-            arr[erase] = (245, 245, 245)
+            # Tránh tô trắng sáng (245) dưới áo trắng/peplum gây cảm giác liền thành váy trắng
+            target_luma = float(arr[t_mask].mean()) if t_mask.any() else 128.0
+            fill_rgb = (168, 168, 168) if target_luma >= 185.0 else (230, 230, 230)
+            arr[erase] = fill_rgb
     return Image.fromarray(arr[cy1:cy2, cx1:cx2])
+
+
+def split_two_piece_from_dress_mask(person_rgb, dress_mask, *, min_delta_e: float = 18.0):
+    """Tách bộ 2 mảnh khác màu (vd. áo trắng + chân váy xám đậm) khi DeepFashion2 gom nhầm thành 1 mask dress."""
+    import cv2
+    import numpy as np
+
+    rgb = person_rgb.convert("RGB")
+    mask = np.asarray(dress_mask, dtype=bool)
+    h, w = mask.shape[:2]
+    if mask.shape != (rgb.height, rgb.width) or int(mask.sum()) < 1000:
+        return None
+    ys = np.where(mask)[0]
+    y1, y2 = int(ys.min()), int(ys.max())
+    if y2 - y1 < 60:
+        return None
+
+    lab = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2LAB).astype(np.float32)
+    rows = np.arange(h)[:, None]
+    best = None
+    for frac in np.linspace(0.35, 0.72, 16):
+        sy = y1 + int(round(float(frac) * (y2 - y1)))
+        top_m = mask & (rows < sy)
+        bot_m = mask & (rows >= sy)
+        if int(top_m.sum()) < 400 or int(bot_m.sum()) < 400:
+            continue
+        t_med = np.median(lab[top_m], axis=0)
+        b_med = np.median(lab[bot_m], axis=0)
+        d_l = (t_med[0] - b_med[0]) * (100.0 / 255.0)
+        d_a = t_med[1] - b_med[1]
+        d_b = t_med[2] - b_med[2]
+        de = float(np.sqrt(d_l * d_l + d_a * d_a + d_b * d_b))
+        t_std = float(np.mean(np.std(lab[top_m], axis=0)))
+        b_std = float(np.mean(np.std(lab[bot_m], axis=0)))
+        score = de - 0.5 * (t_std + b_std)
+        if best is None or score > best[0]:
+            best = (score, de, top_m, bot_m)
+    if best is None or best[1] < min_delta_e or best[0] < 12.0:
+        return None
+    return best[2], best[3]
+
+
+def _calibrate_person_skin_mask(rgb_arr, pose, exclude_mask=None):
+    """Calibrate person skin mask in LAB/YCrCb from face and neck keypoints, falling back to YCrCb prior."""
+    import cv2
+    import numpy as np
+
+    h, w = rgb_arr.shape[:2]
+    yc = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2YCrCb)
+    lab = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+    prior = (
+        (yc[:, :, 1] >= 132)
+        & (yc[:, :, 1] <= 180)
+        & (yc[:, :, 2] >= 70)
+        & (yc[:, :, 2] <= 130)
+    )
+    if pose is not None and "xy" in pose and "conf" in pose:
+        xy = np.asarray(pose["xy"], dtype=float)
+        conf = np.asarray(pose["conf"], dtype=float)
+        has_shoulders = len(conf) > 6 and conf[5] >= 0.35 and conf[6] >= 0.35
+        sw = abs(xy[5, 0] - xy[6, 0]) if has_shoulders else 0.20 * w
+        cx = 0.5 * (xy[5, 0] + xy[6, 0]) if has_shoulders else 0.5 * w
+        sample = np.zeros((h, w), dtype=bool)
+        if len(conf) > 0 and conf[0] >= 0.35:
+            rad = max(6, int(round(0.12 * max(sw, 20.0))))
+            fx1, fx2 = max(0, int(round(xy[0, 0])) - rad), min(w, int(round(xy[0, 0])) + rad)
+            fy1, fy2 = max(0, int(round(xy[0, 1])) - rad), min(h, int(round(xy[0, 1])) + rad)
+            if fy2 > fy1 and fx2 > fx1:
+                sample[fy1:fy2, fx1:fx2] = True
+        if has_shoulders and len(conf) > 12:
+            hip_ys = [xy[i, 1] for i in (11, 12) if conf[i] >= 0.35]
+            if hip_ys:
+                sy = 0.5 * (xy[5, 1] + xy[6, 1])
+                torso_h = max(20.0, float(np.mean(hip_ys)) - sy)
+                ny1 = max(0, int(round(sy - 0.16 * torso_h)))
+                ny2 = max(0, int(round(sy - 0.02 * torso_h)))
+                nx1 = max(0, int(round(cx - 0.14 * sw)))
+                nx2 = min(w, int(round(cx + 0.14 * sw)))
+                if ny2 > ny1 and nx2 > nx1:
+                    sample[ny1:ny2, nx1:nx2] = True
+        if exclude_mask is not None:
+            ex = np.asarray(exclude_mask, dtype=bool)
+            if ex.shape == (h, w):
+                sample &= ~ex
+        skin_samples = sample & prior
+        if int(skin_samples.sum()) >= 30:
+            skin_med = np.median(lab[skin_samples], axis=0)
+            dl = (lab[:, :, 0] - skin_med[0]) * (100.0 / 255.0)
+            da = lab[:, :, 1] - skin_med[1]
+            db = lab[:, :, 2] - skin_med[2]
+            chroma = np.hypot(da, db)
+            return prior & (chroma <= 11.0) & (np.abs(dl) <= 26.0), True
+    return prior, False
+
+
+def select_person_lower_garment(person_rgb, lower_items, *, pose=None, upper_mask=None):
+    """Select the real lower garment on a person, filtering out DeepFashion2 bare-leg trousers hallucinations."""
+    import numpy as np
+
+    if not lower_items:
+        return None
+    rgb_arr = np.asarray(person_rgb.convert("RGB"))
+    h, w = rgb_arr.shape[:2]
+    skin_mask, skin_calibrated = _calibrate_person_skin_mask(rgb_arr, pose, exclude_mask=upper_mask)
+
+    hy1 = hy2 = None
+    if pose is not None and "xy" in pose and "conf" in pose:
+        xy = np.asarray(pose["xy"], dtype=float)
+        conf = np.asarray(pose["conf"], dtype=float)
+        sh_ys = [xy[i, 1] for i in (5, 6) if len(conf) > i and conf[i] >= 0.35]
+        hip_ys = [xy[i, 1] for i in (11, 12) if len(conf) > i and conf[i] >= 0.35]
+        if sh_ys and hip_ys:
+            sy = float(np.mean(sh_ys))
+            hip_y = float(np.mean(hip_ys))
+            torso_h = hip_y - sy
+            if torso_h >= 20.0:
+                hy1 = max(0, int(round(hip_y - 0.18 * torso_h)))
+                hy2 = min(h, int(round(hip_y + 0.12 * torso_h)))
+
+    stats = []
+    for cand, raw_mask in lower_items:
+        m = np.asarray(raw_mask, dtype=bool)
+        if m.shape != (h, w):
+            continue
+        px = int(m.sum())
+        if px < 200:
+            continue
+        ys, xs = np.where(m)
+        my1, my2 = int(ys.min()), int(ys.max())
+        mx1, mx2 = int(xs.min()), int(xs.max())
+        raw_box = cand.get("box")
+        if raw_box is not None and len(raw_box) >= 4:
+            bx1, by1, bx2, by2 = [float(v) for v in raw_box[:4]]
+        else:
+            bx1, by1, bx2, by2 = float(mx1), float(my1), float(mx2 + 1), float(my2 + 1)
+        box_h = max(1.0, by2 - by1)
+        top_gap = max(0.0, (my1 - by1) / box_h)
+        hip_cov = None
+        if hy1 is not None and hy2 is not None and hy2 > hy1:
+            hx1 = max(0, int(round(bx1)))
+            hx2 = min(w, int(round(bx2)))
+            if hx2 <= hx1:
+                hx1, hx2 = mx1, mx2 + 1
+            hip_cov = float(m[hy1:hy2, hx1:hx2].mean())
+        skin_ratio = float((m & skin_mask).sum()) / float(px)
+        stats.append(
+            {
+                "cand": cand,
+                "mask": m,
+                "label": str(cand.get("label") or ""),
+                "conf": float(cand.get("confidence", 0.0)),
+                "px": px,
+                "my1": my1,
+                "my2": my2,
+                "top_gap": top_gap,
+                "hip_cov": hip_cov,
+                "skin_ratio": skin_ratio,
+            }
+        )
+
+    if not stats:
+        return None
+
+    hip_short_bottoms = [
+        item
+        for item in stats
+        if item["label"] in {"skirt", "shorts"}
+        and item["conf"] >= 0.25
+        and (item["hip_cov"] is None or item["hip_cov"] >= 0.35)
+        and not (skin_calibrated and item["skin_ratio"] >= 0.65)
+    ]
+
+    valid = []
+    for item in stats:
+        if item["label"] == "trousers":
+            hip_cov = item["hip_cov"]
+            top_gap = item["top_gap"]
+            skin_ratio = item["skin_ratio"]
+            # Rule A: calibrated bare skin legs missing hip coverage
+            if skin_calibrated and skin_ratio >= 0.55 and ((hip_cov is not None and hip_cov <= 0.30) or top_gap >= 0.20):
+                continue
+            # Rule B: hollow-hip trousers starting below a real hip-covering skirt or shorts
+            if (
+                hip_short_bottoms
+                and ((hip_cov is not None and hip_cov <= 0.25) or top_gap >= 0.25)
+                and any(
+                    item["my1"] >= sb["my1"] + 0.35 * max(1, sb["my2"] - sb["my1"])
+                    for sb in hip_short_bottoms
+                )
+            ):
+                continue
+            # Rule C: uncalibrated headless selfie bare legs
+            if (not skin_calibrated) and skin_ratio >= 0.70 and hip_cov is not None and hip_cov <= 0.20 and top_gap >= 0.25:
+                continue
+        valid.append(item)
+
+    if not valid:
+        return None
+
+    img_area = float(max(1, h * w))
+    best = max(
+        valid,
+        key=lambda it: (
+            it["conf"]
+            * math.sqrt(max(it["px"] / img_area, 1e-6))
+            * ((0.65 + 0.50 * it["hip_cov"]) if it["hip_cov"] is not None else 1.0)
+        ),
+    )
+    return best["cand"], best["mask"]
+
+
+def _choose_person_category_garment(person_rgb, cands, category: str, primitives, *, pose=None, min_conf: float = 0.20):
+    """Select the primary garment on a person photo for a category, guarding lower_body against bare-leg hallucinations."""
+    import numpy as np
+
+    if category == "lower_body":
+        lower_items = [
+            (c, primitives.detection_mask(c, person_rgb.size, image=person_rgb, refine_background=False))
+            for c in cands
+            if category_for(c["label"]) == "lower_body" and float(c.get("confidence", 0.0)) >= min_conf
+        ]
+        upper_masks = [
+            np.asarray(primitives.detection_mask(c, person_rgb.size, image=person_rgb, refine_background=False), dtype=bool)
+            for c in cands
+            if category_for(c["label"]) == "upper_body" and float(c.get("confidence", 0.0)) >= 0.25
+        ]
+        upper_mask = np.logical_or.reduce(upper_masks) if upper_masks else None
+        selected = select_person_lower_garment(person_rgb, lower_items, pose=pose, upper_mask=upper_mask)
+        return selected if selected is not None else (None, None)
+
+    cand = primitives.choose_primary_garment([c for c in cands if category_for(c["label"]) == category])
+    if cand is None or float(cand.get("confidence", 0.0)) < min_conf:
+        return None, None
+    mask = primitives.detection_mask(cand, person_rgb.size, image=person_rgb, refine_background=False)
+    return cand, mask
+
+
+def _is_distinct_two_piece(
+    person_rgb,
+    orig_preserved_mask,
+    person_cands,
+    target_category: str,
+    primitives,
+    *,
+    dress_mask=None,
+    pose=None,
+) -> bool:
+    """Xác nhận người mặc 2 mảnh tách biệt (áo + váy/quần khác màu) để không bị nhầm thành đầm liền."""
+    import cv2
+    import numpy as np
+
+    p_mask = np.asarray(orig_preserved_mask, dtype=bool)
+    lab = cv2.cvtColor(np.asarray(person_rgb.convert("RGB")), cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    def _pair_delta_e(mask_a, mask_b) -> float:
+        a_only = mask_a & (~mask_b)
+        b_only = mask_b & (~mask_a)
+        if int(a_only.sum()) < 200 or int(b_only.sum()) < 200:
+            return 0.0
+        a_med = np.median(lab[a_only], axis=0)
+        b_med = np.median(lab[b_only], axis=0)
+        d_l = (a_med[0] - b_med[0]) * (100.0 / 255.0)
+        d_a = a_med[1] - b_med[1]
+        d_b = a_med[2] - b_med[2]
+        return float(np.sqrt(d_l * d_l + d_a * d_a + d_b * d_b))
+
+    target_cand, t_mask_raw = _choose_person_category_garment(
+        person_rgb, person_cands, target_category, primitives, pose=pose, min_conf=0.20
+    )
+    if target_cand is not None and t_mask_raw is not None:
+        t_mask = np.asarray(t_mask_raw, dtype=bool)
+        if _pair_delta_e(t_mask, p_mask) >= 12.0:
+            return True
+    if dress_mask is not None:
+        d_mask = np.asarray(dress_mask, dtype=bool)
+        if d_mask.shape == p_mask.shape and _pair_delta_e(d_mask & (~p_mask), p_mask) >= 12.0:
+            return True
+    return False
+
+
+def extract_inner_top_with_mask(person_rgb, inner_mask, *, min_area_ratio: float = 0.02):
+    """Cắt món trang phục hiện tại của khách ra nền trung tính chuẩn 3:4 để gửi Genlook multi-product layering."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    rgb = person_rgb.convert("RGB")
+    mask = np.asarray(inner_mask, dtype=bool)
+    h, w = mask.shape[:2]
+    if mask.shape != (rgb.height, rgb.width) or float(mask.mean()) < min_area_ratio or int(mask.sum()) < 400:
+        return None
+    eroded = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    if int(eroded.sum()) >= 400:
+        mask = eroded
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return None
+    x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    occ = 0.72
+    target_h = max(128, int(round(bh / occ)), int(round((bw / occ) * 4 / 3)))
+    target_w = max(128, int(round(bw / occ)), int(round(target_h * 3 / 4)))
+    src = np.asarray(rgb)
+    garment_luma = float(src[mask].mean()) if mask.any() else 128.0
+    bg_val = 168 if garment_luma >= 205.0 else 245
+    bg = np.full((bh, bw, 3), bg_val, dtype=np.uint8)
+    sub_mask = mask[y1:y2, x1:x2]
+    bg[sub_mask] = src[y1:y2, x1:x2][sub_mask]
+    canvas = Image.new("RGB", (target_w, target_h), (bg_val, bg_val, bg_val))
+    ox, oy = (target_w - bw) // 2, (target_h - bh) // 2
+    canvas.paste(Image.fromarray(bg), (ox, oy))
+    return canvas
+
+
+def detect_and_restore_bare_chest_vneck(person_rgb, output_rgb, orig_upper_mask, pose):
+    """Phát hiện rãnh chữ V lộ ngực trần (khi gốc có áo trong) và phục hồi áo trong gốc bằng feather blend."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    src_img = person_rgb.convert("RGB")
+    out_img = output_rgb.convert("RGB")
+    if out_img.size != src_img.size:
+        out_img = out_img.resize(src_img.size, Image.Resampling.LANCZOS)
+
+    h, w = src_img.height, src_img.width
+    upper_mask = np.asarray(orig_upper_mask, dtype=bool)
+    if upper_mask.shape != (h, w) or int(upper_mask.sum()) < 300:
+        return out_img, {"bareChestDetected": False, "reason": "invalid_upper_mask"}
+
+    xy = np.asarray(pose["xy"], dtype=float)
+    conf = np.asarray(pose["conf"], dtype=float)
+    if conf[5] < 0.35 or conf[6] < 0.35 or (conf[11] < 0.35 and conf[12] < 0.35):
+        return out_img, {"bareChestDetected": False, "reason": "incomplete_pose"}
+
+    cx = 0.5 * (xy[5, 0] + xy[6, 0])
+    sy = 0.5 * (xy[5, 1] + xy[6, 1])
+    sw = abs(xy[5, 0] - xy[6, 0])
+    hip_ys = [xy[idx, 1] for idx in (11, 12) if conf[idx] >= 0.35]
+    torso_h = float(np.mean(hip_ys)) - sy
+    if sw < 28.0 or torso_h < 40.0:
+        return out_img, {"bareChestDetected": False, "reason": "torso_too_small"}
+
+    src_arr = np.asarray(src_img)
+    out_arr = np.asarray(out_img)
+    src_yc = cv2.cvtColor(src_arr, cv2.COLOR_RGB2YCrCb)
+    out_yc = cv2.cvtColor(out_arr, cv2.COLOR_RGB2YCrCb)
+    src_lab = cv2.cvtColor(src_arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+    out_lab = cv2.cvtColor(out_arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    # Lấy mẫu màu da thật của chính người trong ảnh từ cổ + vùng mặt quanh mũi
+    sample_mask = np.zeros((h, w), dtype=bool)
+    ny1, ny2 = max(0, int(round(sy - 0.16 * torso_h))), max(0, int(round(sy - 0.02 * torso_h)))
+    nx1, nx2 = max(0, int(round(cx - 0.14 * sw))), min(w, int(round(cx + 0.14 * sw)))
+    if ny2 > ny1 and nx2 > nx1:
+        sample_mask[ny1:ny2, nx1:nx2] = True
+    if conf[0] >= 0.35:
+        rad = max(6, int(round(0.10 * sw)))
+        fx1, fx2 = max(0, int(round(xy[0, 0])) - rad), min(w, int(round(xy[0, 0])) + rad)
+        fy1, fy2 = max(0, int(round(xy[0, 1])) - rad), min(h, int(round(xy[0, 1])) + rad)
+        sample_mask[fy1:fy2, fx1:fx2] = True
+    sample_mask &= ~upper_mask
+    prior_skin = (
+        (src_yc[:, :, 1] >= 133)
+        & (src_yc[:, :, 1] <= 178)
+        & (src_yc[:, :, 2] >= 72)
+        & (src_yc[:, :, 2] <= 128)
+    )
+    skin_samples = sample_mask & prior_skin
+    if int(skin_samples.sum()) < 30:
+        return out_img, {"bareChestDetected": False, "reason": "insufficient_skin_sample"}
+
+    skin_med = np.median(src_lab[skin_samples], axis=0)
+    skin_l = float(skin_med[0]) * (100.0 / 255.0)
+    skin_a = float(skin_med[1]) - 128.0
+    skin_b = float(skin_med[2]) - 128.0
+
+    def _is_person_skin(yc_arr, lab_arr):
+        l_val = lab_arr[:, :, 0] * (100.0 / 255.0)
+        a_val = lab_arr[:, :, 1] - 128.0
+        b_val = lab_arr[:, :, 2] - 128.0
+        chroma_dist = np.hypot(a_val - skin_a, b_val - skin_b)
+        return (
+            (yc_arr[:, :, 1] >= 136)
+            & (yc_arr[:, :, 1] <= 178)
+            & (yc_arr[:, :, 2] >= 72)
+            & (yc_arr[:, :, 2] <= 122)
+            & (chroma_dist <= 9.0)
+            & (np.abs(l_val - skin_l) <= 24.0)
+        )
+
+    rx1, rx2 = max(0, int(round(cx - 0.28 * sw))), min(w, int(round(cx + 0.28 * sw)))
+    ry1, ry2 = max(0, int(round(sy + 0.02 * torso_h))), min(h, int(round(sy + 0.56 * torso_h)))
+    if rx2 <= rx1 or ry2 <= ry1:
+        return out_img, {"bareChestDetected": False, "reason": "invalid_chest_roi"}
+
+    chest_roi = np.zeros((h, w), dtype=bool)
+    chest_roi[ry1:ry2, rx1:rx2] = True
+    orig_skin = _is_person_skin(src_yc, src_lab)
+    orig_shirt_chest = chest_roi & upper_mask & (~orig_skin)
+    shirt_pixels = int(orig_shirt_chest.sum())
+    if shirt_pixels < max(120, int(0.20 * int(chest_roi.sum()))):
+        return out_img, {"bareChestDetected": False, "reason": "person_no_inner_shirt_in_chest"}
+
+    out_skin = _is_person_skin(out_yc, out_lab)
+    d_l = (out_lab[:, :, 0] - src_lab[:, :, 0]) * (100.0 / 255.0)
+    d_a = out_lab[:, :, 1] - src_lab[:, :, 1]
+    d_b = out_lab[:, :, 2] - src_lab[:, :, 2]
+    delta_e = np.sqrt(d_l * d_l + d_a * d_a + d_b * d_b)
+
+    raw_new_skin = orig_shirt_chest & out_skin & (delta_e >= 12.0)
+    closed = (
+        cv2.morphologyEx(raw_new_skin.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+    ) & orig_shirt_chest
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(closed.astype(np.uint8))
+    top_band_y = ry1 + int(round(0.30 * (ry2 - ry1)))
+    center_x1, center_x2 = cx - 0.15 * sw, cx + 0.15 * sw
+    vneck_mask = np.zeros((h, w), dtype=bool)
+    for cid in range(1, num_labels):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        top_y = int(stats[cid, cv2.CC_STAT_TOP])
+        cent_x = float(centroids[cid, 0])
+        if (top_y <= top_band_y and area >= 40) or (center_x1 <= cent_x <= center_x2 and area >= 150):
+            vneck_mask |= labels == cid
+
+    exposed_pixels = int(vneck_mask.sum())
+    if exposed_pixels < max(150, int(0.05 * shirt_pixels)):
+        return out_img, {"bareChestDetected": False, "reason": "ok", "exposedPixels": exposed_pixels}
+
+    # Chặn nhầm áo khoác màu da (chiếm hầu hết bề ngang ngực thay vì chỉ khe chữ V ở giữa)
+    row_widths = vneck_mask[ry1:ry2, rx1:rx2].sum(axis=1)
+    active_rows = row_widths[row_widths > 0]
+    mean_width_ratio = float(active_rows.mean()) / max(1.0, float(rx2 - rx1)) if len(active_rows) else 0.0
+    if mean_width_ratio > 0.68 or exposed_pixels > int(0.70 * shirt_pixels):
+        return out_img, {"bareChestDetected": False, "reason": "garment_skin_tone_ambiguous", "exposedPixels": exposed_pixels}
+
+    dilated = (cv2.dilate(vneck_mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0) & orig_shirt_chest
+    alpha = cv2.GaussianBlur(dilated.astype(np.uint8) * 255, (5, 5), 0).astype(np.float32) / 255.0
+    alpha *= orig_shirt_chest.astype(np.float32)
+    blended = np.clip(
+        alpha[:, :, None] * src_arr.astype(np.float32) + (1.0 - alpha[:, :, None]) * out_arr.astype(np.float32),
+        0,
+        255,
+    ).astype(np.uint8)
+    return Image.fromarray(blended), {
+        "bareChestDetected": True,
+        "restored": True,
+        "reason": "outerwear_bare_chest_restored",
+        "exposedPixels": exposed_pixels,
+        "exposedRatio": round(exposed_pixels / float(shirt_pixels), 3),
+    }
+
+
+def _build_below_preserved_zone(orig_mask, *, pose=None, result_target_mask=None, orig_upper_mask=None):
+    """Build lower-leg region strictly below orig_mask, excluding new target garment and old upper garment."""
+    import cv2
+    import numpy as np
+
+    h, w = orig_mask.shape[:2]
+    ys, xs = np.where(orig_mask)
+    if len(xs) == 0:
+        return np.zeros((h, w), dtype=bool)
+    y_min, y_max = int(ys.min()), int(ys.max())
+    x_min, x_max = int(xs.min()), int(xs.max())
+    span = max(1, y_max - y_min + 1)
+
+    y_start = min(h, y_max + max(4, int(round(0.05 * span))))
+    if pose is not None and pose.get("box") is not None:
+        y_end = min(h, int(round(float(pose["box"][3]))))
+    else:
+        y_end = min(h, y_max + int(round(2.5 * span)))
+
+    pad_x = int(round(0.15 * max(1, x_max - x_min + 1)))
+    bx1 = max(0, x_min - pad_x)
+    bx2 = min(w, x_max + pad_x + 1)
+    if pose is not None and pose.get("box") is not None:
+        px1 = max(0, int(round(float(pose["box"][0]))))
+        px2 = min(w, int(round(float(pose["box"][2]))))
+        ix1, ix2 = max(bx1, px1), min(bx2, px2)
+        if ix2 > ix1:
+            bx1, bx2 = ix1, ix2
+
+    zone = np.zeros((h, w), dtype=bool)
+    if y_end > y_start and bx2 > bx1:
+        zone[y_start:y_end, bx1:bx2] = True
+
+    kernel = np.ones((5, 5), np.uint8)
+    for excl in (result_target_mask, orig_upper_mask):
+        if excl is not None:
+            em = np.asarray(excl, dtype=bool)
+            if em.shape == (h, w) and em.any():
+                zone &= ~(cv2.dilate(em.astype(np.uint8), kernel, iterations=1) > 0)
+    return zone
+
+
+def restore_preserved_region_pixels(
+    person_rgb,
+    output_rgb,
+    orig_preserved_mask,
+    result_target_mask,
+    vton_category: str,
+    *,
+    orig_upper_mask=None,
+    result_preserved_mask=None,
+    result_dress_mask=None,
+    pose=None,
+    delta_e_threshold: float = 16.0,
+):
+    """Phục hồi trực tiếp pixel vùng trang phục gốc bị đổi màu ($0, giữ nguyên gấu áo/cạp quần mới)."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    src_img = person_rgb.convert("RGB")
+    out_img = output_rgb.convert("RGB")
+    if out_img.size != src_img.size:
+        out_img = out_img.resize(src_img.size, Image.Resampling.LANCZOS)
+
+    orig_mask = np.asarray(orig_preserved_mask, dtype=bool)
+    h, w = orig_mask.shape[:2]
+    if orig_mask.shape != (src_img.height, src_img.width) or int(orig_mask.sum()) < 250:
+        return out_img, {"restored": False, "reason": "preserved_region_too_small"}
+
+    ys = np.where(orig_mask)[0]
+    y_min, y_max = int(ys.min()), int(ys.max())
+    span = max(1, y_max - y_min + 1)
+
+    restore_mask = orig_mask.copy()
+    rt_mask_valid = None
+    overlap_band = None
+    if result_target_mask is not None:
+        rt_mask = np.asarray(result_target_mask, dtype=bool)
+        if rt_mask.shape == (h, w):
+            rt_mask_valid = rt_mask
+            rt_dilated = cv2.dilate(rt_mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+            overlap_band = np.zeros_like(restore_mask)
+            if vton_category == "upper_body":
+                overlap_band[: y_min + int(round(0.42 * span)), :] = True
+            else:
+                overlap_band[y_max - int(round(0.45 * span)) :, :] = True
+            restore_mask &= ~(rt_dilated & overlap_band)
+    else:
+        if vton_category == "upper_body":
+            restore_mask[: y_min + int(round(0.25 * span)), :] = False
+        else:
+            restore_mask[y_max - int(round(0.25 * span)) + 1 :, :] = False
+
+    if vton_category == "upper_body" and any(
+        x is not None for x in (orig_upper_mask, result_preserved_mask, result_dress_mask, pose)
+    ):
+        src_lab = cv2.cvtColor(np.asarray(src_img), cv2.COLOR_RGB2LAB).astype(np.float32)
+        out_lab = cv2.cvtColor(np.asarray(out_img), cv2.COLOR_RGB2LAB).astype(np.float32)
+        d_l = (out_lab[:, :, 0] - src_lab[:, :, 0]) * (100.0 / 255.0)
+        d_a = out_lab[:, :, 1] - src_lab[:, :, 1]
+        d_b = out_lab[:, :, 2] - src_lab[:, :, 2]
+        delta_e = np.sqrt(d_l * d_l + d_a * d_a + d_b * d_b)
+        de_thresh = max(10.0, float(delta_e_threshold) * 0.70)
+
+        below_zone = _build_below_preserved_zone(
+            orig_mask, pose=pose, result_target_mask=result_target_mask, orig_upper_mask=orig_upper_mask
+        )
+        extra = below_zone & (delta_e >= de_thresh)
+        below_overlap_y = y_min + int(round(0.42 * span))
+        below_overlap_rows = np.zeros((h, w), dtype=bool)
+        below_overlap_rows[below_overlap_y:, :] = True
+        for m_extra in (result_preserved_mask, result_dress_mask):
+            if m_extra is not None:
+                em = np.asarray(m_extra, dtype=bool)
+                if em.shape == (h, w):
+                    extra |= em & below_overlap_rows & (delta_e >= de_thresh)
+        if extra.any():
+            extra = cv2.dilate(extra.astype(np.uint8), np.ones((9, 9), np.uint8), iterations=1) > 0
+            extra &= below_overlap_rows
+            k5 = np.ones((5, 5), np.uint8)
+            for excl in (result_target_mask, orig_upper_mask):
+                if excl is not None:
+                    em = np.asarray(excl, dtype=bool)
+                    if em.shape == (h, w) and em.any():
+                        extra &= ~(cv2.dilate(em.astype(np.uint8), k5, iterations=1) > 0)
+            restore_mask |= extra
+
+    restored_pixels = int(restore_mask.sum())
+    if restored_pixels < 200:
+        return out_img, {"restored": False, "reason": "restore_region_too_small", "restoredPixels": restored_pixels}
+
+    alpha = cv2.GaussianBlur(restore_mask.astype(np.uint8) * 255, (7, 7), 0).astype(np.float32) / 255.0
+    clamp = cv2.dilate(restore_mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    if rt_mask_valid is not None and overlap_band is not None:
+        clamp &= ~(rt_mask_valid & overlap_band)
+    alpha *= clamp.astype(np.float32)
+    src_arr = np.asarray(src_img, dtype=np.float32)
+    out_arr = np.asarray(out_img, dtype=np.float32)
+    blended = np.clip(alpha[:, :, None] * src_arr + (1.0 - alpha[:, :, None]) * out_arr, 0, 255).astype(np.uint8)
+    return Image.fromarray(blended), {"restored": True, "restoredPixels": restored_pixels}
 
 
 def measure_preserved_region_bleed(
@@ -653,6 +1468,10 @@ def measure_preserved_region_bleed(
     result_dress_mask=None,
     result_preserved_mask=None,
     delta_e_threshold: float = 16.0,
+    orig_preserved_label: str | None = None,
+    result_preserved_label: str | None = None,
+    orig_upper_mask=None,
+    pose=None,
 ) -> dict:
     """Đo độ lệch màu CIE LAB (Delta E) trên vùng trang phục gốc cần bảo toàn, loại trừ dải giao eo/gấu áo hợp lệ."""
     import cv2
@@ -739,9 +1558,59 @@ def measure_preserved_region_bleed(
     median_de = float(np.median(vals))
     changed_ratio = float((vals >= delta_e_threshold).mean())
     bleed = bool(median_de >= delta_e_threshold and changed_ratio >= 0.40)
+    if bleed:
+        return {
+            "bleedDetected": True,
+            "reason": "preserved_region_color_bleed",
+            "medianDeltaE": round(median_de, 2),
+            "changedRatio": round(changed_ratio, 3),
+            "evalPixels": eval_pixels,
+        }
+
+    if vton_category == "upper_body":
+        below_zone = _build_below_preserved_zone(
+            orig_mask, pose=pose, result_target_mask=result_target_mask, orig_upper_mask=orig_upper_mask
+        )
+        below_total = int(below_zone.sum())
+        if below_total >= 1500:
+            below_changed_px = int((below_zone & (delta_e >= delta_e_threshold)).sum())
+            below_changed_ratio = below_changed_px / float(below_total)
+            ext_mask = np.zeros((h, w), dtype=bool)
+            for m_ext in (result_preserved_mask, result_dress_mask):
+                if m_ext is not None:
+                    em = np.asarray(m_ext, dtype=bool)
+                    if em.shape == (h, w):
+                        ext_mask |= em
+            ext_changed_px = int((ext_mask & below_zone & (delta_e >= max(12.0, delta_e_threshold * 0.75))).sum())
+            if (below_changed_ratio >= 0.06 and below_changed_px >= 1500) or (
+                ext_changed_px >= 1200 and ext_changed_px / float(int(orig_mask.sum())) >= 0.04
+            ):
+                return {
+                    "bleedDetected": True,
+                    "reason": "lower_garment_extension",
+                    "medianDeltaE": round(median_de, 2),
+                    "changedRatio": round(changed_ratio, 3),
+                    "belowChangedRatio": round(below_changed_ratio, 3),
+                    "belowChangedPixels": below_changed_px,
+                    "evalPixels": eval_pixels,
+                }
+
+        if (
+            orig_preserved_label == "skirt"
+            and result_preserved_label in ("shorts", "trousers")
+            and (changed_ratio >= 0.20 or median_de >= max(10.0, delta_e_threshold * 0.65))
+        ):
+            return {
+                "bleedDetected": True,
+                "reason": "preserved_region_shape_changed",
+                "medianDeltaE": round(median_de, 2),
+                "changedRatio": round(changed_ratio, 3),
+                "evalPixels": eval_pixels,
+            }
+
     return {
-        "bleedDetected": bleed,
-        "reason": "preserved_region_color_bleed" if bleed else "ok",
+        "bleedDetected": False,
+        "reason": "ok",
         "medianDeltaE": round(median_de, 2),
         "changedRatio": round(changed_ratio, 3),
         "evalPixels": eval_pixels,

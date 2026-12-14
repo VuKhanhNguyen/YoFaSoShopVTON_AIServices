@@ -16,9 +16,8 @@ ALIASES = {
 }
 
 PROVIDER_INFO = {
-    "fashn_v16": ("FASHN Virtual Try-On v1.6", "fashn_v16", "fal-ai/fashn/tryon/v1.6"),
-    "kling_o1": ("Kling Image O1", "kling_o1", "fal-ai/kling-image/o1"),
     "genlook": ("Genlook Virtual Try-On", "genlook", "https://api.genlook.app/tryon/v1/try-on/sync"),
+    "fashn_v16": ("FASHN Virtual Try-On v1.6", "fashn_v16", "fal-ai/fashn/tryon/v1.6"),
 }
 
 
@@ -43,7 +42,7 @@ def route(
     subtype: str | None = None,
     length: str = "UNKNOWN",
     *,
-    provider: str = "fashn_v16",
+    provider: str = "genlook",
 ) -> dict:
     """Kiểm tra frame/đồ dài trước inference để chặn ảnh thiếu vùng trước khi gọi API."""
     if category not in {"upper_body", "lower_body", "dress"}:
