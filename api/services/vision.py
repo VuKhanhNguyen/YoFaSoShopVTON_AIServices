@@ -753,6 +753,12 @@ class Vision:
                                 )
                             ):
                                 return _pack({"bleedDetected": False, "reason": "person_wearing_dress"})
+                        if getattr(self.settings, "enable_sam2", True) and orig_preserved.get("box") is not None:
+                            refined = self.refine_garment_mask_sam(
+                                person_rgb, orig_preserved.get("box"), initial_mask=resolved_orig_mask
+                            )
+                            if refined is not None:
+                                resolved_orig_mask = refined
                     elif dress_mask is not None:
                         split = split_two_piece_from_dress_mask(person_rgb, dress_mask)
                         if split is not None:
@@ -1557,13 +1563,25 @@ def measure_preserved_region_bleed(
     vals = delta_e[eval_mask]
     median_de = float(np.median(vals))
     changed_ratio = float((vals >= delta_e_threshold).mean())
-    bleed = bool(median_de >= delta_e_threshold and changed_ratio >= 0.40)
+    da_vals = d_a[eval_mask]
+    db_vals = d_b[eval_mask]
+    dab_vals = np.hypot(da_vals, db_vals)
+    chroma_shift = float(np.hypot(float(np.median(da_vals)), float(np.median(db_vals))))
+    chroma_thresh = 8.5
+    chroma_changed_ratio = float((dab_vals >= chroma_thresh).mean())
+    chroma_bleed = bool(
+        chroma_shift >= chroma_thresh
+        and chroma_changed_ratio >= 0.50
+        and median_de >= max(9.5, delta_e_threshold * 0.60)
+    )
+    bleed = bool((median_de >= delta_e_threshold and changed_ratio >= 0.40) or chroma_bleed)
     if bleed:
         return {
             "bleedDetected": True,
             "reason": "preserved_region_color_bleed",
             "medianDeltaE": round(median_de, 2),
             "changedRatio": round(changed_ratio, 3),
+            "chromaShift": round(chroma_shift, 2),
             "evalPixels": eval_pixels,
         }
 
@@ -1613,5 +1631,6 @@ def measure_preserved_region_bleed(
         "reason": "ok",
         "medianDeltaE": round(median_de, 2),
         "changedRatio": round(changed_ratio, 3),
+        "chromaShift": round(chroma_shift, 2),
         "evalPixels": eval_pixels,
     }
