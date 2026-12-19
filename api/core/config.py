@@ -59,8 +59,8 @@ class Settings(BaseSettings):
     genlook_keep_for_days: int = 1
     genlook_timeout_seconds: int = 120
     genlook_use_reference_image: bool = True
-    genlook_outerwear_layer_enabled: bool = True
-    genlook_preserve_bottom_layer_enabled: bool = True
+    genlook_outerwear_layer_enabled: bool = False
+    genlook_preserve_bottom_layer_enabled: bool = False
     genlook_bleed_guard_enabled: bool = True
     genlook_bleed_delta_e: float = 16.0
     vton_download_timeout_seconds: int = 60

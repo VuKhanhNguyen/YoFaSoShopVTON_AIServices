@@ -479,7 +479,8 @@ def _build_genlook_product(
             (
                 "Top ONLY (NOT a dress, NOT a full outfit). Replace ONLY the person's existing upper-body top. "
                 "Strictly preserve the person's existing lower-body garment (skirt, trousers, or shorts) "
-                "completely unchanged in its exact original color, fabric, pleats, pattern, and length"
+                "completely unchanged in its exact original color, hue, fabric, pleats, pattern, silhouette, and length; "
+                "do NOT alter its tint or shape"
             ),
         ]
         if _FLARED_TOP_RE.search(folded_hint) or catalog_length == "AO_DANG_DAI":
@@ -506,7 +507,7 @@ def _build_genlook_product(
             (
                 "Bottom ONLY (NOT a dress, NOT a full outfit). Replace ONLY the person's existing lower-body garment. "
                 "Strictly preserve the person's existing upper-body shirt/top completely unchanged in its exact "
-                "original color, neckline, sleeves, and fabric"
+                "original color, hue, neckline, sleeves, silhouette, and fabric; do NOT alter its tint or shape"
             ),
         ]
         fields = (
@@ -680,14 +681,12 @@ def render_genlook(
     used_inner_top = False
     used_preserved_layer = False
     if has_inner_top and inner_path is not None:
-        inner_color = str(metadata.get("innerTopColor") or "").strip()
         inner_desc = (
             "Base-layer inner shirt/top currently worn by the person underneath outerwear. "
             "Keep this exact inner top on the person underneath the outer layer, preserving its exact color, "
-            "neckline, sleeves, and fabric visible through any lapels, V-neck opening, armholes, cuffs, or hem."
+            "neckline, sleeves, and fabric visible through any lapels, V-neck opening, armholes, cuffs, or hem. "
+            "Match the exact original color, hue, and shade shown in the cutout image without shifting tone."
         )
-        if inner_color:
-            inner_desc = f"{inner_desc} Color: {inner_color}."
         inner_product = {
             "title": "Existing inner base layer top",
             "description": inner_desc,
@@ -697,23 +696,22 @@ def render_genlook(
         sync_files = {"inner_top": _prepare_genlook_upload(inner_path, "inner_top"), **upload_files}
         used_inner_top = True
     elif has_preserved_layer and preserved_path is not None:
-        preserved_color = str(metadata.get("preservedGarmentColor") or "").strip()
         preserved_label = _translate_catalog_token(metadata.get("preservedGarmentLabel"))
         if vton_category == "upper_body":
             p_title = f"Existing lower-body {preserved_label or 'skirt or trousers'}"
             p_desc = (
                 "Customer's existing lower-body garment worn as a separate bottom piece paired with the new top. "
                 "Strictly preserve its exact original color, pleats, fabric, silhouette, and length completely unchanged; "
-                "do NOT recolor it white, turn a skirt into shorts or trousers, or merge it with the top into a dress."
+                "do NOT recolor it white, turn a skirt into shorts or trousers, or merge it with the top into a dress. "
+                "Match the exact original color, hue, and shade shown in the cutout image without shifting tone."
             )
         else:
             p_title = f"Existing upper-body {preserved_label or 'top'}"
             p_desc = (
                 "Customer's existing upper-body shirt/top kept completely unchanged in its exact original color, "
-                "neckline, sleeves, and fabric paired with the new bottom."
+                "neckline, sleeves, and fabric paired with the new bottom. "
+                "Match the exact original color, hue, and shade shown in the cutout image without shifting tone."
             )
-        if preserved_color:
-            p_desc = f"{p_desc} Color: {preserved_color}."
         preserved_product = {
             "title": p_title,
             "description": p_desc,

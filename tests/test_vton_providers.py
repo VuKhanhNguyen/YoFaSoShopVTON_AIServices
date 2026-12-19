@@ -489,10 +489,10 @@ def test_genlook_202_polling_errors_and_health_ready(settings, tmp_path):
         cfg = c.get("/internal/v1/config-check")
         assert cfg.status_code == 200 and cfg.json()["vtonReady"] is True and cfg.json()["genlookCrop"] is False
         assert cfg.json()["genlookUseReferenceImage"] is True
-        assert cfg.json()["genlookOuterwearLayerEnabled"] is True
-        assert cfg.json()["genlookPreserveBottomLayerEnabled"] is True
+        assert cfg.json()["genlookOuterwearLayerEnabled"] is False
+        assert cfg.json()["genlookPreserveBottomLayerEnabled"] is False
         assert cfg.json()["genlookBleedGuardEnabled"] is True
-        assert cfg.json()["bleedGuardVersion"] == 4
+        assert cfg.json()["bleedGuardVersion"] == 5
         assert cfg.json()["fashnFallbackReady"] is False
         assert "gk_poll_secret" not in cfg.text
 
@@ -719,7 +719,8 @@ def test_genlook_layer_mode_metadata_and_multi_product_outerwear_fallback(settin
     first_body, first_files, _ = sent_calls[0]
     assert len(first_body["products"]) == 2
     assert first_body["products"][0]["images"] == [{"source": {"fileKey": "inner_top"}}]
-    assert "xanh navy" in first_body["products"][0]["description"]
+    assert "xanh navy" not in first_body["products"][0]["description"]
+    assert "cutout image" in first_body["products"][0]["description"]
     assert "layered OVER" in first_body["products"][1]["description"]
     assert first_files == ["inner_top", "product"]
 
@@ -818,7 +819,8 @@ def test_genlook_preserves_existing_bottom_via_two_product_and_falls_back_on_400
     assert len(ok_body["products"]) == 2
     assert ok_body["products"][0]["images"] == [{"source": {"fileKey": "preserved_garment"}}]
     assert "skirt" in ok_body["products"][0]["title"].lower()
-    assert "xám" in ok_body["products"][0]["description"]
+    assert "xám" not in ok_body["products"][0]["description"]
+    assert "cutout image" in ok_body["products"][0]["description"]
     assert ok_body["products"][1]["title"] == "ÁO SƠ MI VẢI THÔ ỐP EO, XẾP NẾP TRANG TRÍ"
     assert ok_files == ["preserved_garment", "product"]
 
@@ -1244,6 +1246,8 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
     result = pipeline.run(job)
     assert len(genlook_calls) == 1
     assert genlook_calls[0].get("referencePath") is not None
+    assert genlook_calls[0].get("preservedGarmentPath") is None
+    assert genlook_calls[0].get("innerTopPath") is None
     assert len(fake_fal.calls) == 0  # Không tốn gọi FASHN khi pixel restoration đã xử lý!
     assert result["provider"]["provider"] == "genlook"
     assert result["provider"]["bleedGuard"]["pixelRestoreApplied"] is True
@@ -1270,7 +1274,8 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
     assert result2["provider"]["fallbackFrom"] == "genlook"
     assert result2["provider"]["bleedGuard"]["fallbackApplied"] is True
 
-    # Case 3: Outerwear (ÁO VEST NAM) -> tách innerTopPath gửi Genlook + chạy guard_outerwear_inner_top
+    # Case 3: Opt-in outerwear 2-product (ÁO VEST NAM) -> tách innerTopPath gửi Genlook + chạy guard_outerwear_inner_top
+    settings.genlook_outerwear_layer_enabled = True
     guard_called = []
     monkeypatch.setattr(
         pipeline.vision,
@@ -1300,14 +1305,16 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
         20,
     )
     result3 = pipeline.run(job3)
+    settings.genlook_outerwear_layer_enabled = False
     assert genlook_calls[-1].get("innerTopPath") is not None
     assert genlook_calls[-1].get("innerTopColor") == "xanh navy"
     assert result3["provider"]["usedInnerTopLayer"] is True
     assert result3["provider"]["outerwearGuard"]["restored"] is True
     assert guard_called == [True]
 
-    # Case 4: Non-outerwear SP00000019 -> tách preservedGarmentPath (váy xám đậm), gửi Genlook 2-product,
+    # Case 4: Opt-in non-outerwear 2-product SP00000019 -> tách preservedGarmentPath (váy xám đậm), gửi Genlook 2-product,
     # và kể cả khi Genlook trả dress_hallucination mà không có FAL_KEY vẫn tự phục hồi pixel váy xám gốc!
+    settings.genlook_preserve_bottom_layer_enabled = True
     settings.fal_key = None
     bleed_mode["reason"] = "dress_hallucination"
     received_orig_mask = []
@@ -1345,6 +1352,7 @@ def test_pipeline_genlook_bleed_pixel_restore_and_dress_hallucination_fallback(s
         20,
     )
     result4 = pipeline.run(job4)
+    settings.genlook_preserve_bottom_layer_enabled = False
     assert genlook_calls[-1].get("preservedGarmentPath") is not None
     assert genlook_calls[-1].get("preservedGarmentColor") == "xám"
     assert genlook_calls[-1].get("preservedGarmentLabel") == "skirt"
@@ -1571,5 +1579,76 @@ def test_restore_preserved_region_pixels_cleans_below_skirt_trouser_strips_witho
     # 4. New bare forearms preserved (old blue long sleeves MUST NOT come back!)
     assert float(np.abs(arr[310, 95].astype(float) - np.array(skin_rgb)).mean()) < 5.0
     assert float(np.abs(arr[310, 260].astype(float) - np.array(skin_rgb)).mean()) < 5.0
+
+
+def test_default_genlook_settings_enforce_single_product_one_credit():
+    """Default Genlook settings must send single-product payloads (1 credit) with $0 bleed guard active."""
+    from api.core.config import Settings
+
+    cfg = Settings(_env_file=None, ai_internal_api_key="x" * 40)
+    assert cfg.genlook_preserve_bottom_layer_enabled is False
+    assert cfg.genlook_outerwear_layer_enabled is False
+    assert cfg.genlook_resolution == "default"
+    assert cfg.genlook_bleed_guard_enabled is True
+
+
+def test_measure_preserved_region_bleed_catches_chroma_hue_shift_for_both_upper_and_lower_body():
+    """Detect coherent hue/chroma shifts (e.g. light blue -> mint green) at similar lightness without false positives."""
+    from api.services.vision import measure_preserved_region_bleed
+
+    h, w = 500, 320
+    bg_rgb = (220, 220, 218)
+    light_blue = (149, 171, 180)
+    mint_green = (154, 186, 175)
+    brighter_blue = (164, 186, 195)
+
+    # Case 1 (upper_body): trying white top turns light-blue jeans into pastel mint green (dE < 16, chromaShift >= 8.5)
+    orig_u = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+    orig_u[60:220, 90:230] = (28, 40, 72)
+    orig_u[220:460, 95:225] = light_blue
+    jeans_mask = np.zeros((h, w), dtype=bool)
+    jeans_mask[220:460, 95:225] = True
+    top_mask = np.zeros((h, w), dtype=bool)
+    top_mask[60:230, 90:230] = True
+
+    mint_out_u = orig_u.copy()
+    mint_out_u[60:230, 90:230] = (244, 244, 244)
+    mint_out_u[220:460, 95:225] = mint_green
+    res_u = measure_preserved_region_bleed(
+        Image.fromarray(orig_u), Image.fromarray(mint_out_u), jeans_mask, top_mask, "upper_body"
+    )
+    assert res_u["bleedDetected"] is True
+    assert res_u["reason"] == "preserved_region_color_bleed"
+    assert res_u["chromaShift"] >= 8.5
+
+    # Case 2 (lower_body): trying trousers turns light-blue shirt into pastel mint green
+    orig_l = np.full((h, w, 3), bg_rgb, dtype=np.uint8)
+    orig_l[60:240, 90:230] = light_blue
+    orig_l[240:460, 95:225] = (45, 48, 52)
+    shirt_mask = np.zeros((h, w), dtype=bool)
+    shirt_mask[60:240, 90:230] = True
+    pants_mask = np.zeros((h, w), dtype=bool)
+    pants_mask[235:460, 95:225] = True
+
+    mint_out_l = orig_l.copy()
+    mint_out_l[60:240, 90:230] = mint_green
+    mint_out_l[235:460, 95:225] = (75, 65, 58)
+    res_l = measure_preserved_region_bleed(
+        Image.fromarray(orig_l), Image.fromarray(mint_out_l), shirt_mask, pants_mask, "lower_body"
+    )
+    assert res_l["bleedDetected"] is True
+    assert res_l["reason"] == "preserved_region_color_bleed"
+    assert res_l["chromaShift"] >= 8.5
+
+    # Case 3: Pure brightness/lighting shift (same blue hue, zero chroma shift) -> ok (no false positive)
+    bright_out_u = orig_u.copy()
+    bright_out_u[60:230, 90:230] = (244, 244, 244)
+    bright_out_u[220:460, 95:225] = brighter_blue
+    res_ok = measure_preserved_region_bleed(
+        Image.fromarray(orig_u), Image.fromarray(bright_out_u), jeans_mask, top_mask, "upper_body"
+    )
+    assert res_ok["bleedDetected"] is False
+    assert res_ok["reason"] == "ok"
+
 
 
